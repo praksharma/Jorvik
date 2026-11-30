@@ -81,9 +81,10 @@ def load_geometry(filename):
                               and gmsh.model.occ.getMass(dim, tag) <= max(scale, 1e-12) * 1e-12)
                 if not degenerate:
                     raise ValueError(f"Entity ({dim}, {tag}) has no display elements.")
+            _, downward_adj = gmsh.model.getAdjacencies(dim, tag)
             ent_rec = {"dimension": dim, "tag": tag, "type": gmsh.model.getType(dim, tag),
                        "name": gmsh.model.getEntityName(dim, tag), "degenerate": degenerate,
-                       "boundary": [list(e) for e in gmsh.model.getBoundary([(dim, tag)], oriented=False)],
+                       "boundary": [[dim - 1, int(t)] for t in sorted(set(downward_adj))],
                        "groups": [g["tag"] for g in groups if g["dimension"] == dim and tag in g["entities"]],
                        "positions": vertices}
             if (dim, tag) in entity_colours:

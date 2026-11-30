@@ -37,9 +37,13 @@ def validate_refinement(refinement):
         raise ValueError('Enable boundary distance export or set a positive boundary bias.')
     if 'region' in refinement and refinement['region'] is not None:
         region = refinement['region']
+        reg_ents = region.get('entities') if isinstance(region, dict) else None
         if (not isinstance(region, dict) or not isinstance(region.get('label'), str)
                 or not region['label'].strip() or region['label'] != region['label'].strip()
-                or sorted(region.get('entities', [])) != sorted(entities)):
+                or not isinstance(reg_ents, list)
+                or any(not isinstance(item, list) or len(item) != 2
+                       or type(item[0]) is not int or type(item[1]) is not int for item in reg_ents)
+                or sorted(reg_ents) != sorted(entities)):
             raise ValueError('Invalid refinement boundary-region reference.')
     return {
         'mode': 'boundary_distance',
@@ -62,6 +66,30 @@ def _segment_distance(points, seg_a, seg_b):
     t = np.clip(t, 0.0, 1.0)
     closest = seg_a + t[:, None] * ab
     return np.linalg.norm(points - closest, axis=1)
+
+
+def _triangle_distance(points, tri_a, tri_b, tri_c):
+    """Exact 3D Euclidean distance from each point (N,3) to paired triangles (tri_a, tri_b, tri_c)."""
+    e0 = tri_b - tri_a
+    e1 = tri_c - tri_a
+    vp = points - tri_a
+    a00 = np.einsum('ij,ij->i', e0, e0)
+    a01 = np.einsum('ij,ij->i', e0, e1)
+    a11 = np.einsum('ij,ij->i', e1, e1)
+    b0 = np.einsum('ij,ij->i', vp, e0)
+    b1 = np.einsum('ij,ij->i', vp, e1)
+    det = a00 * a11 - a01 * a01
+    safe_det = np.where(det > 1e-24, det, 1.0)
+    s = np.where(det > 1e-24, (a11 * b0 - a01 * b1) / safe_det, -1.0)
+    t = np.where(det > 1e-24, (a00 * b1 - a01 * b0) / safe_det, -1.0)
+    inside = (det > 1e-24) & (s >= 0.0) & (t >= 0.0) & (s + t <= 1.0)
+    proj = tri_a + s[:, None] * e0 + t[:, None] * e1
+    dist_plane = np.linalg.norm(points - proj, axis=1)
+    dist_edges = np.minimum(
+        np.minimum(_segment_distance(points, tri_a, tri_b), _segment_distance(points, tri_b, tri_c)),
+        _segment_distance(points, tri_c, tri_a),
+    )
+    return np.where(inside, dist_plane, dist_edges)
 
 
 def evaluate_boundary_distance(gmsh, entities, points):
@@ -99,13 +127,9 @@ def evaluate_boundary_distance(gmsh, entities, points):
             idx = neighbors[:, col]
             best = np.minimum(best, _segment_distance(points, seg_a[idx], seg_b[idx]))
         return best
-    # dim == 2: dense surface sampling across reference face triangles
-    samples = []
-    bary = np.array([
-        [1/3, 1/3, 1/3], [1, 0, 0], [0, 1, 0], [0, 0, 1],
-        [0.5, 0.5, 0], [0.5, 0, 0.5], [0, 0.5, 0.5],
-        [0.6, 0.2, 0.2], [0.2, 0.6, 0.2], [0.2, 0.2, 0.6],
-    ], dtype=np.float64)
+    # dim == 2: exact point-to-triangle distance across reference face triangles
+    all_tris = []
+    fallback_nodes = []
     for tag in tags:
         node_tags, coords, _ = gmsh.model.mesh.getNodes(2, tag, includeBoundary=True)
         if not len(node_tags):
@@ -122,12 +146,26 @@ def evaluate_boundary_distance(gmsh, entities, points):
                 for ids in indices:
                     tris.append([mapping[int(row[i])] for i in ids])
         if tris:
-            tri_arr = np.asarray(tris, dtype=np.float64)
-            pts = np.einsum('kb,nbj->nkj', bary, tri_arr).reshape(-1, 3)
-            samples.append(pts)
+            all_tris.append(np.asarray(tris, dtype=np.float64))
         else:
-            samples.append(np.asarray(list(mapping.values()), dtype=np.float64))
-    cloud = np.concatenate(samples, axis=0)
+            fallback_nodes.append(np.asarray(list(mapping.values()), dtype=np.float64))
+    if all_tris:
+        tri_arr = np.concatenate(all_tris, axis=0)
+        centroids = np.mean(tri_arr, axis=1)
+        tree = cKDTree(centroids)
+        k = min(8, len(centroids))
+        _, neighbors = tree.query(points, k=k)
+        if k == 1:
+            neighbors = neighbors[:, None]
+        best = np.full(len(points), np.inf, dtype=np.float64)
+        for col in range(k):
+            idx = neighbors[:, col]
+            best = np.minimum(
+                best,
+                _triangle_distance(points, tri_arr[idx, 0], tri_arr[idx, 1], tri_arr[idx, 2]),
+            )
+        return best
+    cloud = np.concatenate(fallback_nodes, axis=0)
     tree = cKDTree(cloud)
     distances, _ = tree.query(points, k=1)
     return np.asarray(distances, dtype=np.float64)

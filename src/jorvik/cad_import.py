@@ -50,16 +50,20 @@ def detect_coordinate_units(filename, source_format=None):
     found = set()
     if kind == 'step':
         upper = text.upper()
+        si_found = set()
         for match in re.finditer(r'SI_UNIT\s*\(\s*(\.[A-Z]+\.|\$)\s*,\s*\.METRE\.\s*\)', upper):
             unit = _STEP_SI_PREFIX.get(match.group(1))
             if unit:
-                found.add(unit)
+                si_found.add(unit)
+        conv_found = set()
         if re.search(r"CONVERSION_BASED_UNIT\s*\(\s*'INCH'", upper):
-            found.add('in')
-        elif re.search(r"CONVERSION_BASED_UNIT\s*\(\s*'FOOT'", upper):
-            found.add('ft')
-        if len(found) == 1:
-            return next(iter(found))
+            conv_found.add('in')
+        if re.search(r"CONVERSION_BASED_UNIT\s*\(\s*'FOOT'", upper):
+            conv_found.add('ft')
+        if len(conv_found) == 1 and len(si_found) <= 1:
+            return next(iter(conv_found))
+        if not conv_found and len(si_found) == 1:
+            return next(iter(si_found))
         return DEFAULT_UNITS
     # IGES Global section: inspect lines with 'G' in column 73 (or standard Hollerith unit tokens)
     global_lines = [line[:72] for line in text.splitlines() if len(line) >= 73 and line[72] == 'G']
@@ -220,18 +224,29 @@ def heal_and_remap(filename, *, tolerance=1e-6, regions=None):
         for (dim, old_tag), old_info in sorted(before.items()):
             candidates = []
             for (new_dim, new_tag), new_info in after.items():
-                if new_dim != dim:
+                if new_dim != dim or old_info['type'] != new_info['type']:
                     continue
                 com_dist = math.dist(old_info['com'], new_info['com'])
                 bounds_diff = max(abs(a - b) for a, b in zip(old_info['bounds'], new_info['bounds']))
-                mass_scale = max(abs(old_info['mass']), 1.0)
-                mass_diff = abs(old_info['mass'] - new_info['mass']) / mass_scale
+                if dim == 0:
+                    mass_diff = 0.0
+                else:
+                    mass_scale = max(abs(old_info['mass']), 1e-12)
+                    mass_diff = abs(old_info['mass'] - new_info['mass']) / mass_scale
                 if com_dist <= match_tol and bounds_diff <= match_tol and mass_diff <= 1e-2:
                     candidates.append(new_tag)
             if len(candidates) == 1:
                 entity_map[f'{dim}:{old_tag}'] = candidates[0]
             else:
                 unmapped.append([dim, old_tag])
+        from collections import Counter
+        target_counts = Counter((int(k.split(':')[0]), v) for k, v in entity_map.items())
+        for k, v in list(entity_map.items()):
+            d_int, old_int = (int(part) for part in k.split(':'))
+            if target_counts[(d_int, v)] > 1:
+                del entity_map[k]
+                unmapped.append([d_int, old_int])
+        unmapped.sort()
         remapped_regions = None
         if regions is not None:
             remapped_regions = []
@@ -273,20 +288,21 @@ def open_source(gmsh, filename):
         raise ValueError(f'{msg} {detail}' if detail else msg)
     if not path.is_file():
         raise ValueError('Geometry file does not exist.')
-    if kind == 'geo':
-        gmsh.open(str(path))
-    else:
-        gmsh.model.add(path.stem)
-        # OCC can print directly to native stdout despite General.Terminal=0.
-        # Workers reserve stdout for JSON: retain native diagnostics on stderr.
-        sys.stdout.flush()
-        saved_stdout = os.dup(1)
-        try:
-            os.dup2(2, 1)
+    # Native Gmsh / OCC loaders can print directly to FD 1 despite General.Terminal=0.
+    # Workers reserve stdout for JSON: redirect native diagnostics to stderr.
+    sys.stdout.flush()
+    saved_stdout = os.dup(1)
+    try:
+        os.dup2(2, 1)
+        if kind == 'geo':
+            gmsh.open(str(path))
+        else:
+            gmsh.model.add(path.stem)
             gmsh.model.occ.importShapes(str(path), highestDimOnly=False, format=kind)
-        finally:
-            os.dup2(saved_stdout, 1)
-            os.close(saved_stdout)
+    finally:
+        os.dup2(saved_stdout, 1)
+        os.close(saved_stdout)
+    if kind != 'geo':
         gmsh.model.occ.synchronize()
     return kind
 

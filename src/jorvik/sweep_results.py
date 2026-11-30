@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import numpy as np
 from .parametrisation import validate_setup
-from .export import to_xarray
+from .export import ARRAY_FIELDS, to_xarray
 from .sweep_integrity import validate_integrity, verify_integrity
 
 
@@ -34,6 +34,8 @@ def inspect_sweep(path, *, allow_partial=False, require_integrity=False):
         if not isinstance(integrity, dict) or integrity.get('algorithm') != 'sha256':
             raise ValueError('Unsupported sweep integrity algorithm.')
         verify_integrity(_file(root, manifest['plan']), integrity.get('plan'))
+        if 'consolidated_bundle' in manifest:
+            verify_integrity(_file(root, manifest['consolidated_bundle']), integrity.get('consolidated_bundle'))
     elif require_integrity:
         raise ValueError('This legacy sweep has no integrity checksums.')
     status = manifest.get('status')
@@ -189,9 +191,11 @@ def iter_sweep_datasets(path, *, allow_partial=False, require_integrity=False):
             raise ValueError('Configuration file provenance differs from its plan.')
         parameters = setup['design_configuration']['parameters']
         names = list(parameters)
-        if (arrays['_gs_design_parameter'].tolist() != names
+        def _str_list(arr):
+            return [v.decode('utf-8') if isinstance(v, (bytes, np.bytes_)) else str(v) for v in arr.tolist()]
+        if (_str_list(arrays['_gs_design_parameter']) != names
                 or not np.array_equal(arrays['_gs_design_values'], list(parameters.values()))
-                or arrays['_gs_design_units'].tolist() != [setup['design_configuration']['units'][key] for key in names]):
+                or _str_list(arrays['_gs_design_units']) != [setup['design_configuration']['units'][key] for key in names]):
             raise ValueError('Configuration parameter arrays differ from its provenance.')
         batches = []
         for region in metadata['datasets']:
@@ -200,10 +204,11 @@ def iter_sweep_datasets(path, *, allow_partial=False, require_integrity=False):
                 raise ValueError('Dataset label or source identity differs from the sweep.')
             batch['coordinates'] = arrays[region['array']]
             batch['entity_tags'] = arrays[region['entity_tags']]
-            if 'normals' in region: batch['normals'] = arrays[region['normals']]
-            if 'weights' in region: batch['weights'] = arrays[region['weights']]
-            if 'tangents' in region: batch['tangents'] = arrays[region['tangents']]
-            if 'boundary_distances' in region: batch['boundary_distances'] = arrays[region['boundary_distances']]
+            for extra_field in ARRAY_FIELDS:
+                if extra_field in ('coordinates', 'entity_tags'):
+                    continue
+                if extra_field in region and region[extra_field] in arrays:
+                    batch[extra_field] = arrays[region[extra_field]]
             batches.append(batch)
         expected_counts = {item['label']: item['count'] for item in run['manifest']['datasets']}
         if setup.get('geo_overrides'):
@@ -211,7 +216,7 @@ def iter_sweep_datasets(path, *, allow_partial=False, require_integrity=False):
                 raise ValueError('Dataset labels differ from the sweep manifest.')
         elif {item['label']: item['count'] for item in batches} != expected_counts:
             raise ValueError('Dataset labels or counts differ from the sweep manifest.')
-        checked = to_xarray(batches); checked.close(); del checked
+        checked = to_xarray(batches, float_dtype=metadata.get('float_dtype', 'float64')); checked.close(); del checked
         yield {'id': record['id'], 'parameters': dict(parameters),
                'units': dict(setup['design_configuration']['units']), 'datasets': batches}
 

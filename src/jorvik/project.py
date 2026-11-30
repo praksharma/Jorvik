@@ -11,7 +11,11 @@ from .cad_import import FORMATS, validate_import_metadata
 from .sampling_methods import METHODS, RESOLUTIONS
 from .topology import validate_topology
 from .regions import validate_regions
-from .export import ARRAY_FIELDS, atomic_write, validate_batch_header, validate_points, validate_tags
+from .export import (
+    ARRAY_FIELDS, EXTRA_PINN_ARRAY_FIELDS, _OPTIONAL_1D_FLOAT_FIELDS,
+    _OPTIONAL_3D_VEC_FIELDS, _OPTIONAL_2D_REG_FIELDS, _OPTIONAL_3D_REG_FIELDS,
+    atomic_write, validate_batch_header, validate_points, validate_tags,
+)
 from .normals import validate_normals
 from .weights import validate_weights, validate_tangents
 from .refinement import validate_distances
@@ -101,6 +105,9 @@ def save_project(path, geometry, areas, state, *, include_samples=True):
             if 'weights' in area: rec['has_weights'] = True
             if 'tangents' in area: rec['has_tangents'] = True
             if 'boundary_distances' in area: rec['has_distances'] = True
+            extra_present = [f for f in EXTRA_PINN_ARRAY_FIELDS if f in area and area[f] is not None]
+            if extra_present:
+                rec['extra_arrays'] = extra_present
         records.append(rec)
     generated = [area for area, status, _ in areas if status == 'Generated']
     generated_labels, source_identity = set(), None
@@ -148,6 +155,10 @@ def save_project(path, geometry, areas, state, *, include_samples=True):
                     if distances is not None:
                         array(f'areas/{i}_distances.npy',distances)
                         del distances
+                    for field in EXTRA_PINN_ARRAY_FIELDS:
+                        if field in area and area[field] is not None:
+                            dt = np.int32 if field == 'time_window_index' else np.float64
+                            array(f'areas/{i}_{field}.npy', np.asarray(area[field], dtype=dt))
     atomic_write(path,write)
 
 
@@ -301,6 +312,32 @@ def load_project(path, *, as_numpy=False):
                 if distances is not None:
                     area['boundary_distances'] = distances if as_numpy else distances.tolist()
                     del distances
+                for field in record.get('extra_arrays', []):
+                    if field not in EXTRA_PINN_ARRAY_FIELDS:
+                        raise ValueError(f'Unsupported saved array field in project: {field}')
+                    raw_arr = array(f'areas/{i}_{field}.npy')
+                    if field == 'time_window_index':
+                        arr_checked = np.asarray(raw_arr, dtype=np.int32)
+                        if arr_checked.shape != (area['count'],):
+                            raise ValueError(f'Invalid saved {field} array shape in project.')
+                    else:
+                        arr_checked = np.asarray(raw_arr, dtype=np.float64)
+                        if not np.isfinite(arr_checked).all():
+                            raise ValueError(f'Non-finite values in saved {field} array in project.')
+                        if field in _OPTIONAL_1D_FLOAT_FIELDS and arr_checked.shape != (area['count'],):
+                            raise ValueError(f'Invalid saved {field} array shape in project.')
+                        elif field in _OPTIONAL_3D_VEC_FIELDS and arr_checked.shape != (area['count'], 3):
+                            raise ValueError(f'Invalid saved {field} array shape in project.')
+                        elif field in _OPTIONAL_2D_REG_FIELDS:
+                            k_reg = len(area.get('adf_region_labels', []))
+                            if arr_checked.shape != (area['count'], k_reg):
+                                raise ValueError(f'Invalid saved {field} array shape in project.')
+                        elif field in _OPTIONAL_3D_REG_FIELDS:
+                            k_reg = len(area.get('adf_region_labels', []))
+                            if arr_checked.shape != (area['count'], k_reg, 3):
+                                raise ValueError(f'Invalid saved {field} array shape in project.')
+                    area[field] = arr_checked if as_numpy else arr_checked.tolist()
+                    del raw_arr, arr_checked
         if manifest.get('samples_omitted'):
             from .sampling_recipe import request_from_area
             for record in manifest['areas']:
@@ -386,3 +423,12 @@ def validate_state(geometry, areas, state):
         validate_setup(setup)
         if setup['source_hash'] != geometry['source_hash'] or not set(setup['regions']) <= labels:
             raise ValueError('Invalid parametrisation references or values.')
+        for step in setup.get('region_transforms', []):
+            if not set(step.get('regions', [])) <= labels:
+                raise ValueError('Invalid parametrisation references or values.')
+        if 'design' in setup:
+            from .parameter_design import parse_region_target
+            for param in setup['design'].get('parameters', []):
+                parsed = parse_region_target(param.get('target'))
+                if parsed is not None and parsed[0] not in labels:
+                    raise ValueError('Invalid parametrisation references or values.')

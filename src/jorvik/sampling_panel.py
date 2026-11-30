@@ -392,7 +392,7 @@ class SamplingPanel(SamplingRecipeActions, QWidget):
             entities, kind = snapshot['entities'], 'region'
         elif isinstance(target, dict) and target.get('internal_interface'):
             entities = [[2, int(t)] for t in target['faces']]
-            kind = 'entities'
+            kind = 'selection'
             internal_iface = True
         elif isinstance(target, dict) and 'volume_tag' in target:
             entities, kind = [[3, target['volume_tag']]], 'interior'

@@ -292,13 +292,18 @@ def generate_design(base_setup, design):
                 candidates = qmc.Sobol(dimensions, scramble=True, rng=rng).random_base2((count - 1).bit_length())[:count]
         low = np.asarray([parameter['start'] for parameter in parameters], dtype=float)
         high = np.asarray([parameter['stop'] for parameter in parameters], dtype=float)
-        rows = low + candidates * (high - low)
+        rows = np.clip(low + candidates * (high - low), low, high)
     units = {parameter['name']: parameter['unit'] for parameter in parameters}
     bindings = {parameter['name']: parameter['target'] for parameter in parameters}
     # A persisted base can contain a large explicit-value design. Exclude it
     # before any copies so N configurations never copy N source values each.
     template = deepcopy({key: value for key, value in base_setup.items()
                          if key not in ('design', 'design_configuration')})
+    if 'region_transforms' in template:
+        template['region_transforms'] = [
+            s for s in template['region_transforms']
+            if not str(s.get('step_id', '')).startswith('design:')
+        ]
     result, rejected = [], []
     for index, row in enumerate(rows, 1):
         identity = f'configuration_{index:06d}'

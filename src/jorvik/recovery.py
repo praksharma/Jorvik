@@ -34,9 +34,9 @@ class RecoveryActions:
         self.recovery_digest = None
 
     def autosave(self):
-        if not self.geometry or self.project_busy(): return False
+        if not self.geometry or self.project_busy() or getattr(self, '_offering_recovery', False): return False
         digest = self.workspace_digest()
-        if digest == self.saved_digest:
+        if digest == self.saved_digest and self.saved_digest is not None:
             self.clear_recovery()
             return False
         if digest == self.recovery_digest and self.recovery_path.is_file(): return True
@@ -75,10 +75,12 @@ class RecoveryActions:
             lock.setStaleLockTime(0)
             if not lock.tryLock(0): continue  # A live window owns this copy.
             try:
+                self._offering_recovery = True
                 answer = QMessageBox.question(self, 'Recover interrupted session',
                     'A recovery copy from an interrupted session is available. Recover it now?',
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
                     QMessageBox.StandardButton.Yes)
+                self._offering_recovery = False
                 if answer == QMessageBox.StandardButton.Cancel: return
                 if answer == QMessageBox.StandardButton.Yes:
                     if self.load_project_file(path):
@@ -87,4 +89,5 @@ class RecoveryActions:
                 elif answer == QMessageBox.StandardButton.No:
                     path.unlink(missing_ok=True)
             finally:
+                self._offering_recovery = False
                 lock.unlock()

@@ -7,6 +7,8 @@ def measure_weights(count, domain_measure, *, importance=None):
     """Return per-point positive measure weights summing to domain_measure."""
     if type(count) is not int or count <= 0:
         raise ValueError('Point count must be a positive integer.')
+    if type(domain_measure) is bool or type(domain_measure) not in (int, float):
+        raise ValueError('Domain measure must be a finite positive number.')
     measure = float(domain_measure)
     if not math.isfinite(measure) or measure <= 0:
         raise ValueError('Domain measure must be a finite positive number.')
@@ -81,6 +83,7 @@ def transport_weights(batch, linear, *, original_normals=None):
     uniform_scale = math.sqrt(scale2) if is_uniform else None
     dim = batch.get('entity_dimension')
     new_tangents = None
+    new_surface_plane_normal = None
     if dim == 3:
         new_weights = weights * det
     elif dim == 2:
@@ -92,8 +95,13 @@ def transport_weights(batch, linear, *, original_normals=None):
             plane = np.asarray(batch['surface_plane_normal'], dtype=np.float64)
             if plane.shape != (3,) or not np.isfinite(plane).all() or not np.isclose(np.linalg.norm(plane), 1.0, rtol=1e-6, atol=1e-8):
                 raise ValueError('Invalid planar surface normal for measure transport.')
-            stretch = det * float(np.linalg.norm(plane @ np.linalg.inv(linear)))
+            mapped_plane = plane @ np.linalg.inv(linear)
+            mapped_norm = float(np.linalg.norm(mapped_plane))
+            if not math.isfinite(mapped_norm) or mapped_norm <= 0:
+                raise ValueError('Transform produced degenerate planar surface normal.')
+            stretch = det * mapped_norm
             new_weights = weights * stretch
+            new_surface_plane_normal = (mapped_plane / mapped_norm).tolist()
         elif is_uniform:
             new_weights = weights * (uniform_scale ** 2)
         else:
@@ -115,6 +123,9 @@ def transport_weights(batch, linear, *, original_normals=None):
             new_tangents = (mapped / stretch[:, None]).tolist()
         elif original_normals is not None and 'normal_planes' in batch:
             tags = np.asarray(batch['entity_tags'])
+            required_tags = {str(int(t)) for t in np.unique(tags)}
+            if not isinstance(batch['normal_planes'], dict) or not required_tags <= set(batch['normal_planes']):
+                raise ValueError('Parent plane frames must cover all sampled edge tags.')
             stretch = np.empty(batch['count'], dtype=np.float64)
             for tag, values in batch['normal_planes'].items():
                 plane = np.asarray(values, dtype=np.float64)
@@ -149,4 +160,6 @@ def transport_weights(batch, linear, *, original_normals=None):
     }
     if new_tangents is not None:
         result['tangents'] = new_tangents
+    if new_surface_plane_normal is not None:
+        result['surface_plane_normal'] = new_surface_plane_normal
     return result

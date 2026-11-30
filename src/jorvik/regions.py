@@ -41,6 +41,12 @@ def validate_regions(regions, geometry):
 def put_region(regions, geometry, label, entities, colour, identity=None):
     """Return a new list; regions may overlap, and existing lists stay untouched."""
     validate_regions(regions, geometry)
+    if not isinstance(label, str):
+        raise ValueError('Boundary region labels must be non-empty and unique.')
+    if not isinstance(entities, (list, tuple)) or any(
+        not isinstance(e, (list, tuple)) or len(e) != 2 or any(type(v) is not int for v in e) for e in entities
+    ):
+        raise ValueError('Choose at least one face or edge for a boundary region.')
     if identity is not None and not any(r['id'] == identity for r in regions):
         raise ValueError('This boundary region no longer exists.')
     record = {'id': identity or uuid4().hex, 'label': label.strip(),

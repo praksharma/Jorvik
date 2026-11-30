@@ -1,6 +1,7 @@
 """Versioned sampling recipes without Qt, CAD execution or point arrays."""
 from copy import deepcopy
 import json
+import math
 from pathlib import Path
 import re
 from .cad_import import validate_import_metadata
@@ -8,6 +9,17 @@ from .refinement import validate_refinement
 from .sampling_methods import METHODS, RESOLUTIONS
 
 FIELDS = ('target', 'entities', 'method', 'count', 'seed', 'label', 'resolution', 'compute_mode', 'cpu_threads')
+OPTIONAL_ENRICHMENT_KEYS = (
+    'internal_interface',
+    'singularity_refinement',
+    'include_differential_geometry',
+    'include_adf',
+    'adf_regions',
+    'adf_order',
+    'adf_transfinite_exponent',
+    'spacetime',
+    'periodic_partner',
+)
 
 
 def _entities(value, *, empty=False, allow_volumes=False):
@@ -46,7 +58,7 @@ def validate_settings(settings):
     """Validate sampling inputs independently of optional legacy provenance."""
     if not isinstance(settings, dict): raise ValueError('Sampling settings must be an object.')
     target = settings.get('target')
-    if target not in ('selection', 'group', 'region', 'interior'):
+    if target not in ('selection', 'group', 'region', 'interior', 'entities'):
         raise ValueError('Invalid recipe sampling target.')
     _entities(settings.get('entities'), empty=target == 'interior', allow_volumes=target in ('interior', 'group'))
     if target == 'interior' and settings['entities'] and any(item[0] != 3 for item in settings['entities']):
@@ -78,9 +90,62 @@ def validate_settings(settings):
         if settings['refinement'] is None:
             raise ValueError('Omit refinement when boundary refinement is disabled.')
         validate_refinement(settings['refinement'])
-    allowed = set(FIELDS) | {'region', 'refinement'}
+    if 'internal_interface' in settings:
+        if settings['internal_interface'] is not True or any(item[0] != 2 for item in settings['entities']):
+            raise ValueError('Internal interface recipes require 2D face entities and internal_interface=True.')
+    for bool_key in ('include_differential_geometry', 'include_adf'):
+        if bool_key in settings and settings[bool_key] is not True:
+            raise ValueError(f'Omit {bool_key} when disabled.')
+    for num_key in ('adf_order', 'adf_transfinite_exponent'):
+        if num_key in settings:
+            val = settings[num_key]
+            if type(val) is bool or type(val) not in (int, float) or not math.isfinite(float(val)) or float(val) <= 0:
+                raise ValueError(f'Invalid {num_key} setting in recipe.')
+    if 'adf_regions' in settings:
+        if not isinstance(settings['adf_regions'], list):
+            raise ValueError('Invalid adf_regions setting in recipe.')
+    if 'singularity_refinement' in settings:
+        scfg = settings['singularity_refinement']
+        if not isinstance(scfg, dict):
+            raise ValueError('Invalid singularity_refinement setting in recipe.')
+    if 'spacetime' in settings:
+        st = settings['spacetime']
+        if (not isinstance(st, dict) or not isinstance(st.get('time_bounds'), (list, tuple))
+                or len(st['time_bounds']) != 2):
+            raise ValueError('Invalid spacetime setting in recipe.')
+    if 'periodic_partner' in settings:
+        pcfg = settings['periodic_partner']
+        if not isinstance(pcfg, dict) or not isinstance(pcfg.get('entities'), list) or not pcfg['entities']:
+            raise ValueError('Invalid periodic_partner setting in recipe.')
+    allowed = set(FIELDS) | {'region', 'refinement'} | set(OPTIONAL_ENRICHMENT_KEYS)
     if set(settings) - allowed:
         raise ValueError('Recipes contain settings and references only, without generated point arrays.')
+
+
+def _extract_optional_enrichments(source_dict, settings):
+    if source_dict.get('internal_interface') is True or source_dict.get('normal_kind') == 'interface_outward_pair':
+        settings['internal_interface'] = True
+    if isinstance(source_dict.get('singularity_refinement'), dict):
+        settings['singularity_refinement'] = deepcopy(source_dict['singularity_refinement'])
+    if source_dict.get('include_differential_geometry') is True or source_dict.get('differential_geometry_status') == 'available':
+        settings['include_differential_geometry'] = True
+    if source_dict.get('include_adf') is True or source_dict.get('adf_status') == 'available':
+        settings['include_adf'] = True
+        if isinstance(source_dict.get('adf_regions'), list):
+            settings['adf_regions'] = deepcopy(source_dict['adf_regions'])
+        for k in ('adf_order', 'adf_transfinite_exponent'):
+            if k in source_dict and type(source_dict[k]) in (int, float):
+                settings[k] = float(source_dict[k])
+    if isinstance(source_dict.get('spacetime'), dict):
+        settings['spacetime'] = deepcopy(source_dict['spacetime'])
+    elif source_dict.get('spacetime_status') == 'available' and isinstance(source_dict.get('time_bounds'), list):
+        settings['spacetime'] = {
+            'enabled': True,
+            'time_bounds': deepcopy(source_dict['time_bounds']),
+            'causal_windows': int(source_dict.get('causal_window_count', 8)),
+        }
+    if isinstance(source_dict.get('periodic_partner'), dict):
+        settings['periodic_partner'] = deepcopy(source_dict['periodic_partner'])
 
 
 def create_recipe(request):
@@ -88,6 +153,8 @@ def create_recipe(request):
     defaults = {'resolution': 32, 'compute_mode': 'reproducible', 'cpu_threads': 1}
     try: settings = {key: deepcopy(request[key] if key in request else defaults[key]) for key in FIELDS}
     except KeyError as error: raise ValueError(f'Missing sampling recipe setting: {error.args[0]}') from None
+    if settings['target'] == 'entities':
+        settings['target'] = 'selection'
     if settings['target'] == 'interior' and not (
             isinstance(settings.get('entities'), list) and settings['entities']
             and all(isinstance(e, list) and len(e) == 2 and e[0] == 3 for e in settings['entities'])):
@@ -97,6 +164,7 @@ def create_recipe(request):
         settings['region'] = {key: deepcopy(region.get(key)) for key in ('label', 'entities')}
     if request.get('refinement') is not None:
         settings['refinement'] = validate_refinement(request['refinement'])
+    _extract_optional_enrichments(request, settings)
     recipe = {'schema_version': 1, 'kind': 'jorvik_sampling_recipe',
               'geometry': {key: deepcopy(request.get(key)) for key in ('source_hash', 'source_format', 'import_options')},
               'sampling': settings}
@@ -155,6 +223,9 @@ def bind_recipe(recipe, geometry, regions=()):
             raise ValueError('The recipe boundary region is missing or its membership changed. Reopen the saved project.')
         settings['boundary_region'] = deepcopy(match)
     settings.update({key: deepcopy(geometry[key]) for key in ('source', 'source_hash', 'document', 'source_format', 'import_options')})
+    for opt in ('coordinate_units', 'source_dependencies'):
+        if opt in geometry:
+            settings[opt] = deepcopy(geometry[opt])
     return settings
 
 
@@ -174,6 +245,8 @@ def request_from_area(area, geometry):
     defaults = {'resolution': 32, 'compute_mode': 'reproducible', 'cpu_threads': 1}
     try: settings = {key: deepcopy(area[key] if key in area else defaults[key]) for key in FIELDS}
     except KeyError as error: raise ValueError(f'Missing saved recipe setting: {error.args[0]}') from None
+    if settings['target'] == 'entities':
+        settings['target'] = 'selection'
     settings['count'] = area.get('requested_count', settings['count'])
     if settings['target'] == 'interior' and not (
             isinstance(settings.get('entities'), list) and settings['entities']
@@ -187,6 +260,7 @@ def request_from_area(area, geometry):
         settings['region'] = {key: deepcopy(snapshot[key]) for key in ('label', 'entities')}
     if area.get('refinement') is not None:
         settings['refinement'] = validate_refinement(area['refinement'])
+    _extract_optional_enrichments(area, settings)
     validate_settings(settings)
     available = {(entity['dimension'], entity['tag']) for entity in geometry['entities']}
     if 'topology' in geometry:
@@ -204,8 +278,11 @@ def request_from_area(area, geometry):
             raise ValueError('Saved recipe references a missing or changed imported group.')
     settings.pop('region', None)
     request = {key: deepcopy(geometry[key]) for key in ('source', 'source_hash', 'document')}
-    for field in ('source_format', 'import_options'):
-        if field in geometry: request[field] = deepcopy(geometry[field])
+    for field in ('source_format', 'import_options', 'coordinate_units', 'source_dependencies'):
+        if field in area and field in geometry:
+            request[field] = deepcopy(geometry[field])
+        elif field in ('source_format', 'import_options') and field in geometry:
+            request[field] = deepcopy(geometry[field])
     request.update(settings)
     if settings['target'] == 'region': request['boundary_region'] = deepcopy(area['boundary_region'])
     return request

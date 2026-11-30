@@ -73,6 +73,24 @@ def mesh_convergence_report(geometry, *, target='interior', entities=None,
         normal_statuses.append(batch['normal_status'])
         if 'surface_bounds' in batch:
             surface_reports.append(batch['surface_bounds'])
+        elif batch.get('entity_dimension') == 2:
+            import gmsh
+            gmsh.initialize(['jorvik'], readConfigFiles=False, interruptible=False)
+            try:
+                gmsh.option.setNumber('General.Terminal', 0)
+                open_source(gmsh, Path(geometry['source']).resolve())
+                bounds = gmsh.model.getBoundingBox(-1, -1)
+                extent = max(bounds[i + 3] - bounds[i] for i in range(3))
+                gmsh.option.setNumber('Mesh.MeshSizeMax', extent / float(res))
+                gmsh.option.setNumber('Mesh.ElementOrder', 1)
+                gmsh.option.setNumber('Mesh.RecombineAll', 0)
+                gmsh.model.mesh.generate(2)
+                gmsh.model.mesh.setOrder(1)
+                face_tags = [int(t) for d, t in batch['entities'] if d == 2]
+                if face_tags:
+                    surface_reports.append(certified_surface_bounds(gmsh, face_tags))
+            finally:
+                gmsh.finalize()
     rel_changes = [
         abs(m2 - m1) / max(abs(m2), 1e-12)
         for m1, m2 in zip(measures, measures[1:])
@@ -91,15 +109,22 @@ def mesh_convergence_report(geometry, *, target='interior', entities=None,
 def validate_trimming_and_containment(batch, *, tolerance=1e-2):
     """Verify sampled points satisfy CAD entity containment/trimming and outward normal orientation."""
     import gmsh
+    import hashlib
     points = np.asarray(batch['coordinates'], dtype=np.float64)
     tags = np.asarray(batch['entity_tags'], dtype=np.int32)
     dim = int(batch['entity_dimension'])
     if len(points) != batch['count'] or not np.isfinite(points).all():
         raise ValueError('Batch coordinates are non-finite or do not match count.')
+    if tags.shape != (batch['count'],):
+        raise ValueError('Batch entity_tags length does not match count.')
+    source_path = Path(batch['source']).resolve()
+    if 'source_hash' in batch and source_path.is_file():
+        if hashlib.sha256(source_path.read_bytes()).hexdigest() != batch['source_hash']:
+            raise ValueError('Geometry source changed on disk; source_hash mismatch.')
     gmsh.initialize(['jorvik'], readConfigFiles=False, interruptible=False)
     try:
         gmsh.option.setNumber('General.Terminal', 0)
-        source_format = open_source(gmsh, Path(batch['source']).resolve())
+        source_format = open_source(gmsh, source_path)
         bounds = gmsh.model.getBoundingBox(-1, -1)
         scale = max(bounds[i + 3] - bounds[i] for i in range(3))
         if dim == 1:
@@ -118,6 +143,12 @@ def validate_trimming_and_containment(batch, *, tolerance=1e-2):
                     val = np.asarray(gmsh.model.getValue(2, int(tag), uv))
                     if np.linalg.norm(val - pt) > scale * tolerance:
                         raise ValueError(f'Point {pt.tolist()} deviates from surface (2, {int(tag)}).')
+                    low_uv, high_uv = gmsh.model.getParametrizationBounds(2, int(tag))
+                    span_u = max(float(high_uv[0] - low_uv[0]), 1.0)
+                    span_v = max(float(high_uv[1] - low_uv[1]), 1.0)
+                    if (uv[0] < low_uv[0] - span_u * tolerance or uv[0] > high_uv[0] + span_u * tolerance
+                            or uv[1] < low_uv[1] - span_v * tolerance or uv[1] > high_uv[1] + span_v * tolerance):
+                        raise ValueError(f'Point {pt.tolist()} lies outside parameter bounds on (2, {int(tag)}).')
         elif dim == 3:
             occ_vols = {t for _, t in gmsh.model.occ.getEntities(3)}
             for pt, tag in zip(points, tags):
@@ -132,6 +163,13 @@ def validate_trimming_and_containment(batch, *, tolerance=1e-2):
             normals = np.asarray(batch['normals'], dtype=np.float64)
             if normals.shape != points.shape or not np.allclose(np.linalg.norm(normals, axis=1), 1.0, atol=1e-5):
                 raise ValueError('Batch normals are not valid unit vectors.')
+            if batch.get('normal_kind') != 'interface_outward_pair' and 'parametrisation' not in batch:
+                from .normals import boundary_normals
+                ref_n = boundary_normals(gmsh, dim, points, tags, batch.get('target', 'selection'))
+                if ref_n.get('normal_status') == 'available':
+                    expected_n = np.asarray(ref_n['normals'], dtype=np.float64)
+                    if not np.allclose(normals, expected_n, atol=1e-3):
+                        raise ValueError('Batch normals disagree with outward CAD orientation.')
         return {
             'verified_points': int(len(points)),
             'entity_dimension': dim,

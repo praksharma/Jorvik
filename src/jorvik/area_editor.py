@@ -11,11 +11,14 @@ class AreaEditor(QDialog):
         self.window=window;self.original_label=label
         area,status=window.sampled_areas.areas[label]
         self._original_area = area
+        self._original_target = area.get('target')
+        self._volume_entities = [list(e) for e in area.get('entities', []) if isinstance(e, (list, tuple)) and len(e) == 2 and e[0] == 3]
+        is_interior_or_vol = area['target'] == 'interior' or bool(self._volume_entities)
         self.setWindowTitle('Edit sampled area');self.resize(500,640)
         layout=QVBoxLayout(self);form=QFormLayout();layout.addLayout(form)
         self.label=QLineEdit(label);form.addRow('Label',self.label)
         self.target=QComboBox();self.target.addItem('Faces','face');self.target.addItem('Edges','edge');self.target.addItem('Domain interior','interior')
-        self.target.setCurrentIndex(2 if area['target']=='interior' else (0 if area['entities'][0][0]==2 else 1));form.addRow('Target',self.target)
+        self.target.setCurrentIndex(2 if is_interior_or_vol else (0 if area['entities'][0][0]==2 else 1));form.addRow('Target',self.target)
         self.method=QComboBox()
         for key,title in METHODS.items():self.method.addItem(title,key)
         self.method.setCurrentIndex(self.method.findData(area['method']));form.addRow('Method',self.method)
@@ -90,9 +93,24 @@ class AreaEditor(QDialog):
         for key in ('source_format', 'import_options', 'coordinate_units', 'source_dependencies'):
             if key in self.window.geometry:
                 request[key] = self.window.geometry[key]
-        request.update(label=label,target='interior' if interior else 'selection',entities=[] if interior else entities,
+        if interior and self._volume_entities:
+            target_kind = 'group' if self._original_target == 'group' else 'interior'
+            target_entities = self._volume_entities
+        else:
+            target_kind = 'interior' if interior else 'selection'
+            target_entities = [] if interior else entities
+        request.update(label=label,target=target_kind,entities=target_entities,
                        method=self.method.currentData(),count=self.count.value(),seed=self.seed.value(),resolution=self.resolution.currentData(),
                        compute_mode=self.compute.currentData(),cpu_threads=self.cores.value() if self.compute.currentData()=='multicore' else 1)
+        if not interior and self.target.currentData() == 'face' and (
+                self._original_area.get('internal_interface') or self._original_area.get('normal_kind') == 'interface_outward_pair'):
+            request['internal_interface'] = True
+        if isinstance(self._original_area.get('singularity_refinement'), dict):
+            request['singularity_refinement'] = self._original_area['singularity_refinement']
+            request['all_entities'] = [
+                {'dimension': e['dimension'], 'tag': e['tag']}
+                for e in self.window.geometry.get('entities', [])
+            ]
         if self.area_refinement is not None:
             request['refinement'] = self.area_refinement
         if self.include_differential_geometry.isChecked() and not interior:

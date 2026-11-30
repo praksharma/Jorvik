@@ -12,7 +12,12 @@ def _rotation_matrix(axis, angle, units='deg'):
     if norm <= 1e-12:
         raise ValueError('Rotation axis must be non-zero.')
     u = axis / norm
-    theta = math.radians(float(angle)) if units == 'deg' else float(angle)
+    if units in ('deg', 'degrees'):
+        theta = math.radians(float(angle))
+    elif units in ('rad', 'radians'):
+        theta = float(angle)
+    else:
+        raise ValueError("angle_units must be 'deg'/'degrees' or 'rad'/'radians'.")
     if not math.isfinite(theta):
         raise ValueError('Rotation angle must be finite.')
     c, s = math.cos(theta), math.sin(theta)
@@ -121,7 +126,11 @@ def sample_periodic_pair(
     if any(d != dim for d, _ in src_entities) or any(d != dim for d, _ in tgt_entities):
         raise ValueError('Periodic source and target boundary entities must have the same topological dimension.')
 
-    source_batch = sample_geometry(source_request)
+    base_src_req = {
+        k: v for k, v in source_request.items()
+        if k not in ('include_differential_geometry', 'include_adf', 'spacetime', 'periodic_partner')
+    }
+    source_batch = sample_geometry(base_src_req)
     src_pts = np.asarray(source_batch['coordinates'], dtype=np.float64)
     rot = _rotation_matrix(rotation_axis, rotation_angle, units=angle_units)
     piv = np.asarray(pivot, dtype=np.float64)
@@ -135,6 +144,7 @@ def sample_periodic_pair(
         source_request.get('compute_mode', 'reproducible'),
         source_request.get('cpu_threads', 1),
     )
+    tgt_distances = None
     try:
         if translation == 'auto':
             c_src = _entity_bounds_center(gmsh, src_entities)
@@ -153,7 +163,14 @@ def sample_periodic_pair(
                 f'Periodic target boundary does not match mapped source points within tolerance '
                 f'({max_err:.4g} > {float(tolerance):.4g}).'
             )
-        norm_info = boundary_normals(gmsh, dim, proj_pts, proj_tags, 'entities')
+        norm_info = boundary_normals(gmsh, dim, proj_pts, proj_tags, 'selection')
+        if 'boundary_distances' in source_batch and isinstance(source_batch.get('refinement'), dict):
+            from .refinement import evaluate_boundary_distance
+            ref_ents = source_batch['refinement']['entities']
+            if ref_ents[0][0] == 2:
+                gmsh.model.mesh.generate(2)
+                gmsh.model.mesh.setOrder(1)
+            tgt_distances = evaluate_boundary_distance(gmsh, ref_ents, proj_pts)
     finally:
         gmsh.finalize()
 
@@ -167,11 +184,67 @@ def sample_periodic_pair(
     target_batch = deepcopy(source_batch)
     target_batch['label'] = str(tgt_label)
     target_batch['entities'] = tgt_entities
+    if target_batch.get('target') in ('region', 'group'):
+        target_batch['target'] = 'selection'
+    target_batch.pop('boundary_region', None)
     target_batch['coordinates'] = proj_pts.tolist()
     target_batch['entity_tags'] = proj_tags.tolist()
+    if 'tangents' in source_batch and source_batch['tangents'] is not None:
+        rot_t = np.asarray(source_batch['tangents'], dtype=np.float64) @ rot.T
+        t_len = np.linalg.norm(rot_t, axis=1, keepdims=True)
+        target_batch['tangents'] = (rot_t / np.maximum(t_len, 1e-15)).tolist()
+    if 'surface_plane_normal' in source_batch and source_batch['surface_plane_normal'] is not None:
+        rot_pn = np.asarray(source_batch['surface_plane_normal'], dtype=np.float64) @ rot.T
+        pn_len = float(np.linalg.norm(rot_pn))
+        if pn_len > 1e-15:
+            target_batch['surface_plane_normal'] = (rot_pn / pn_len).tolist()
+    if tgt_distances is not None:
+        target_batch['boundary_distances'] = tgt_distances.tolist()
     for key in ('normals', 'normal_status', 'normal_kind', 'normal_note', 'normal_validation', 'normal_planes'):
         target_batch.pop(key, None)
     target_batch.update(norm_info)
+
+    if source_request.get('include_differential_geometry') and dim in (1, 2):
+        from .differential_geometry import attach_differential_geometry
+        source_batch = attach_differential_geometry(source_batch)
+        target_batch = attach_differential_geometry(target_batch)
+    if source_request.get('include_adf'):
+        from .adf import attach_adf_to_batch
+        geom_meta = {
+            'source': source_batch['source'],
+            'source_hash': source_batch['source_hash'],
+            'dimension': 3 if source_batch.get('interior_domain') == 'solid' else 2,
+            'entities': source_request.get('all_entities', []),
+            'regions': source_request.get('adf_regions', []),
+        }
+        source_batch = attach_adf_to_batch(
+            source_batch, geom_meta,
+            regions=source_request.get('adf_regions') or None,
+            order=float(source_request.get('adf_order', 2.0)),
+            transfinite_exponent=float(source_request.get('adf_transfinite_exponent', 2.0)),
+        )
+        target_batch = attach_adf_to_batch(
+            target_batch, geom_meta,
+            regions=source_request.get('adf_regions') or None,
+            order=float(source_request.get('adf_order', 2.0)),
+            transfinite_exponent=float(source_request.get('adf_transfinite_exponent', 2.0)),
+        )
+    if isinstance(source_request.get('spacetime'), dict) and source_request['spacetime'].get('enabled', True):
+        from .spacetime import attach_spacetime
+        st_cfg = source_request['spacetime']
+        st_seed = source_request.get('seed', 42)
+        source_batch = attach_spacetime(
+            source_batch,
+            time_bounds=st_cfg.get('time_bounds', (0.0, 1.0)),
+            causal_windows=int(st_cfg.get('causal_windows', 8)),
+            seed=st_seed,
+        )
+        target_batch = attach_spacetime(
+            target_batch,
+            time_bounds=st_cfg.get('time_bounds', (0.0, 1.0)),
+            causal_windows=int(st_cfg.get('causal_windows', 8)),
+            seed=st_seed,
+        )
 
     alignment = 'unverified'
     if source_batch.get('normal_status') == 'available' and target_batch.get('normal_status') == 'available':
@@ -228,8 +301,12 @@ def sample_internal_interface(geometry, request, *, volumes=None):
         if not interface_faces:
             raise ValueError('Geometry has no shared internal interface faces between 3D solids.')
         req['entities'] = [[2, int(tag)] for tag in interface_faces]
-    req['target'] = 'entities'
-    batch = sample_geometry(req)
+    req['target'] = 'selection'
+    inner_req = {
+        k: v for k, v in req.items()
+        if k not in ('internal_interface', 'include_differential_geometry', 'include_adf', 'spacetime')
+    }
+    batch = sample_geometry(inner_req)
     pts = np.asarray(batch['coordinates'], dtype=np.float64)
     pt_tags = np.asarray(batch['entity_tags'], dtype=int)
 
@@ -244,6 +321,7 @@ def sample_internal_interface(geometry, request, *, volumes=None):
         occ_volumes = {tag for _, tag in gmsh.model.occ.getEntities(3)}
         normals_primary = np.empty_like(pts, dtype=np.float64)
         face_parent_pairs = {}
+        meshed_3d = False
         for tag in np.unique(pt_tags):
             upward, _ = gmsh.model.getAdjacencies(2, int(tag))
             parents = sorted(int(v) for v in upward)
@@ -269,9 +347,14 @@ def sample_internal_interface(geometry, request, *, volumes=None):
             cand = cand / lengths
             bb = gmsh.model.getBoundingBox(3, v1)
             scale = max(bb[i + 3] - bb[i] for i in range(3))
-            if v1 not in occ_volumes:
+            if v1 not in occ_volumes and not meshed_3d:
+                all_bb = gmsh.model.getBoundingBox(-1, -1)
+                extent = max(all_bb[i + 3] - all_bb[i] for i in range(3))
+                gmsh.option.setNumber('Mesh.MeshSizeMax', extent / float(req.get('resolution', 32)))
+                gmsh.option.setNumber('Mesh.ElementOrder', 1)
                 gmsh.model.mesh.generate(3)
                 gmsh.model.mesh.setOrder(1)
+                meshed_3d = True
 
             def inside_v1(point):
                 if v1 in occ_volumes:
@@ -300,6 +383,7 @@ def sample_internal_interface(geometry, request, *, volumes=None):
         gmsh.finalize()
 
     batch.pop('normal_note', None)
+    batch['internal_interface'] = True
     batch['normals'] = normals_primary.tolist()
     batch['partner_normals'] = (-normals_primary).tolist()
     batch['normal_status'] = 'available'
@@ -312,4 +396,31 @@ def sample_internal_interface(geometry, request, *, volumes=None):
         'interface_volumes': face_parent_pairs,
         'pair_indices': list(range(int(batch['count']))),
     }
+    if req.get('include_differential_geometry'):
+        from .differential_geometry import attach_differential_geometry
+        batch = attach_differential_geometry(batch)
+    if req.get('include_adf'):
+        from .adf import attach_adf_to_batch
+        geom_meta = {
+            'source': batch['source'],
+            'source_hash': batch['source_hash'],
+            'dimension': 3,
+            'entities': req.get('all_entities', []),
+            'regions': req.get('adf_regions', []),
+        }
+        batch = attach_adf_to_batch(
+            batch, geom_meta,
+            regions=req.get('adf_regions') or None,
+            order=float(req.get('adf_order', 2.0)),
+            transfinite_exponent=float(req.get('adf_transfinite_exponent', 2.0)),
+        )
+    if isinstance(req.get('spacetime'), dict) and req['spacetime'].get('enabled', True):
+        from .spacetime import attach_spacetime
+        st_cfg = req['spacetime']
+        batch = attach_spacetime(
+            batch,
+            time_bounds=st_cfg.get('time_bounds', (0.0, 1.0)),
+            causal_windows=int(st_cfg.get('causal_windows', 8)),
+            seed=req.get('seed', 42),
+        )
     return batch

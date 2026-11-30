@@ -71,7 +71,8 @@ def _choose(values, weights):
     cdf[-1] = 1.
     indices = np.searchsorted(cdf, values, side='right')
     previous = np.r_[0., cdf[:-1]]
-    local = (values - previous[indices]) / (cdf[indices] - previous[indices])
+    denom = np.maximum(cdf[indices] - previous[indices], 1e-30)
+    local = np.clip((values - previous[indices]) / denom, 0.0, 1.0)
     return indices, local
 
 
@@ -149,12 +150,18 @@ def _surface_samples(gmsh, tags, method, count, seed, *, return_measure=False):
         raise ValueError('The surface parameterization has invalid derivatives.')
     extra = {}
     if all(gmsh.model.getType(2, tag) == 'Plane' for tag in tags):
-        low, high = gmsh.model.getParametrizationBounds(2, tags[0])
-        uv = (np.asarray(low) + np.asarray(high)) / 2
-        plane_n = np.asarray(gmsh.model.getNormal(tags[0], uv), dtype=float)
-        plane_len = float(np.linalg.norm(plane_n))
-        if plane_n.shape == (3,) and np.isfinite(plane_n).all() and plane_len > 0:
-            extra['surface_plane_normal'] = (plane_n / plane_len).tolist()
+        plane_normals = []
+        for tag in tags:
+            low, high = gmsh.model.getParametrizationBounds(2, tag)
+            uv = (np.asarray(low) + np.asarray(high)) / 2
+            plane_n = np.asarray(gmsh.model.getNormal(tag, uv), dtype=float)
+            plane_len = float(np.linalg.norm(plane_n))
+            if plane_n.shape == (3,) and np.isfinite(plane_n).all() and plane_len > 0:
+                plane_normals.append(plane_n / plane_len)
+        if len(plane_normals) == len(tags) and all(
+            abs(float(np.dot(pn, plane_normals[0]))) >= 1.0 - 1e-6 for pn in plane_normals[1:]
+        ):
+            extra['surface_plane_normal'] = plane_normals[0].tolist()
     output, output_tags = [], []
     warnings = ['Surface trimming uses a separate parameter-space tessellation; curved trim boundaries are numerically approximated.']
     if method == 'grid':
@@ -295,11 +302,20 @@ def _load_geometry(source, source_hash, resolution=32, compute_mode='reproducibl
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     if digest != source_hash:
         raise ValueError('Geometry source changed. Reopen it before sampling.')
+    eff_threads = int(cpu_threads) if compute_mode == 'multicore' else 1
     gmsh.initialize(['jorvik'], readConfigFiles=False, interruptible=False)
     try:
         gmsh.option.setNumber('General.Terminal', 0)
-        gmsh.option.setNumber('General.NumThreads', int(cpu_threads))
+        gmsh.option.setNumber('General.NumThreads', eff_threads)
+        for axis in (1, 2, 3):
+            gmsh.option.setNumber(f'Mesh.MaxNumThreads{axis}D', eff_threads)
+        gmsh.option.setNumber('Mesh.Reproducible', 1 if compute_mode == 'multicore' else 0)
+        gmsh.option.setNumber('Mesh.RandomSeed', 1)
         open_source(gmsh, path)
+        bounds = gmsh.model.getBoundingBox(-1, -1)
+        extent = max(bounds[i + 3] - bounds[i] for i in range(3))
+        if extent > 0 and resolution:
+            gmsh.option.setNumber('Mesh.MeshSizeMax', extent / float(resolution))
         return gmsh
     except Exception:
         gmsh.finalize()
@@ -310,7 +326,8 @@ def _sample_loaded_model(gmsh, request, path, digest, source_format, options, in
     from .refinement import validate_refinement, evaluate_boundary_distance, refinement_density
     from .weights import measure_weights
     method, count, seed = request['method'], request['count'], request['seed']
-    if method not in METHODS or not isinstance(count, int) or not 1 <= count <= 50000 or not isinstance(seed, int) or not 0 <= seed < 2**32:
+    max_count = 500000 if request.get('_allow_large_pool') else 50000
+    if method not in METHODS or type(count) is not int or not 1 <= count <= max_count or type(seed) is not int or not 0 <= seed < 2**32:
         raise ValueError('Invalid sampling settings.')
     refinement = validate_refinement(request.get('refinement'))
     if request['target'] == 'interior':
@@ -320,8 +337,10 @@ def _sample_loaded_model(gmsh, request, path, digest, source_format, options, in
             raise ValueError('Interior sampling requires a closed solid or a coplanar analytic-plane .geo domain. This model has open or non-planar surfaces; sample its faces or provide a valid solid.')
         dim = 3 if interior_domain == 'solid' else 2
         req_entities = request.get('entities') or []
-        vol_entities = sorted(set(tuple(e) for e in req_entities if len(e) == 2 and e[0] == 3))
-        if dim == 3 and vol_entities:
+        if req_entities:
+            if dim != 3 or any(not isinstance(e, (list, tuple)) or len(e) != 2 or e[0] != 3 for e in req_entities):
+                raise ValueError('Interior sampling cannot bind boundary faces or edges.')
+            vol_entities = sorted(set(tuple(e) for e in req_entities))
             tags = [t for _, t in vol_entities]
         else:
             tags = [t for _, t in gmsh.model.getEntities(dim)]
@@ -391,8 +410,10 @@ def _sample_loaded_model(gmsh, request, path, digest, source_format, options, in
             accept_prob = density / (1.0 + refinement['bias'])
             draws = rng.random(len(points))
             accepted = np.flatnonzero(draws < accept_prob)
-            if len(accepted) >= count:
-                chosen = accepted[:count]
+            if len(accepted) > count:
+                chosen = np.sort(rng.choice(accepted, size=count, replace=False))
+            elif len(accepted) == count:
+                chosen = accepted
             else:
                 chosen = np.argsort(draws / accept_prob)[:count]
             points = points[chosen]
@@ -410,7 +431,7 @@ def _sample_loaded_model(gmsh, request, path, digest, source_format, options, in
     if mode == 'multicore':
         notes.append('Multicore meshing can change the numerical mesh and coordinates across runs or thread counts; use Reproducible mode for repeatable meshes.')
     from .normals import boundary_normals
-    normal_data = boundary_normals(gmsh, dim, points, point_tags, request['target'])
+    normal_data = boundary_normals(gmsh, dim, points, point_tags, request['target'], meshed_state=meshed_state, mode=mode)
     if normal_data['normal_status'] == 'unavailable':
         notes.append(normal_data['normal_note'])
     result = {'document': request['document'], 'label': request['label'], 'target': request['target'],
@@ -468,7 +489,8 @@ def sample_geometry_batch(requests):
     for index, request in enumerate(requests):
         path, digest = _verify_request_source(request)
         method, count, seed = request['method'], request['count'], request['seed']
-        if method not in METHODS or not isinstance(count, int) or not 1 <= count <= 50000 or not isinstance(seed, int) or not 0 <= seed < 2**32:
+        max_count = 500000 if request.get('_allow_large_pool') else 50000
+        if method not in METHODS or type(count) is not int or not 1 <= count <= max_count or type(seed) is not int or not 0 <= seed < 2**32:
             raise ValueError('Invalid sampling settings.')
         mode = request.get('compute_mode', 'reproducible')
         threads = request.get('cpu_threads', 1)
@@ -499,26 +521,58 @@ def sample_geometry_batch(requests):
             gmsh.option.setNumber('Mesh.Reproducible', 1 if mode == 'multicore' else 0)
             gmsh.option.setNumber('Mesh.RandomSeed', 1)
             interior_domain = domain_kind(gmsh.model, source_format)
+            all_model_entities = [{'dimension': d, 'tag': t} for d, t in gmsh.model.getEntities() if d in (1, 2)]
             meshed_state = {'dim': 0}
             for idx in indices:
                 req, req_path, req_digest, req_mode, req_threads = verified[idx]
-                outputs[idx] = _sample_loaded_model(
-                    gmsh, req, req_path, req_digest, source_format, options,
-                    interior_domain, req_mode, req_threads, meshed_state,
-                )
+                if req.get('singularity_refinement') or req.get('internal_interface') or isinstance(req.get('periodic_partner'), dict):
+                    outputs[idx] = {
+                        'source': str(req_path),
+                        'source_hash': req_digest,
+                        'interior_domain': interior_domain,
+                        '_all_model_entities': all_model_entities,
+                    }
+                else:
+                    outputs[idx] = _sample_loaded_model(
+                        gmsh, req, req_path, req_digest, source_format, options,
+                        interior_domain, req_mode, req_threads, meshed_state,
+                    )
+                    outputs[idx]['_all_model_entities'] = all_model_entities
         finally:
             gmsh.finalize()
+    _POST_KEYS = ('singularity_refinement', 'internal_interface', 'include_differential_geometry', 'include_adf', 'spacetime', 'periodic_partner')
+    final_outputs = []
     for idx, (req, _, _, _, _) in enumerate(verified):
         batch = outputs[idx]
+        all_model_entities = batch.pop('_all_model_entities', None)
+        if isinstance(req.get('periodic_partner'), dict):
+            from .paired import sample_periodic_pair
+            pcfg = req['periodic_partner']
+            clean_req = {k: v for k, v in req.items() if k != 'periodic_partner'}
+            if (clean_req.get('include_adf') or clean_req.get('singularity_refinement')) and 'all_entities' not in clean_req and all_model_entities:
+                clean_req['all_entities'] = all_model_entities
+            src_batch, tgt_batch = sample_periodic_pair(
+                clean_req,
+                pcfg['entities'],
+                target_label=pcfg.get('target_label'),
+                translation=pcfg.get('translation', 'auto'),
+                rotation_axis=pcfg.get('rotation_axis', (0.0, 0.0, 1.0)),
+                rotation_angle=pcfg.get('rotation_angle', 0.0),
+                angle_units=pcfg.get('angle_units', 'deg'),
+                pivot=pcfg.get('pivot', (0.0, 0.0, 0.0)),
+                tolerance=pcfg.get('tolerance', 1e-2),
+            )
+            final_outputs.extend([src_batch, tgt_batch])
+            continue
         if req.get('singularity_refinement'):
             from .adaptive import sample_with_singularity_refinement
             scfg = req['singularity_refinement']
-            clean_req = {k: v for k, v in req.items() if k != 'singularity_refinement'}
+            clean_req = {k: v for k, v in req.items() if k not in _POST_KEYS}
             geom_meta = {
                 'source': batch['source'],
                 'source_hash': batch['source_hash'],
                 'dimension': 3 if batch.get('interior_domain') == 'solid' else 2,
-                'entities': req.get('all_entities', [{'dimension': d, 'tag': t} for d, t in batch.get('entities', [])]),
+                'entities': req.get('all_entities') or all_model_entities or [],
                 'regions': scfg.get('regions', []),
             }
             batch = sample_with_singularity_refinement(
@@ -530,7 +584,7 @@ def sample_geometry_batch(requests):
             )
         if req.get('internal_interface'):
             from .paired import sample_internal_interface
-            clean_req = {k: v for k, v in req.items() if k != 'internal_interface'}
+            clean_req = {k: v for k, v in req.items() if k not in _POST_KEYS}
             geom_meta = {
                 'source': batch['source'],
                 'source_hash': batch['source_hash'],
@@ -547,7 +601,7 @@ def sample_geometry_batch(requests):
                 'source': batch['source'],
                 'source_hash': batch['source_hash'],
                 'dimension': 3 if batch.get('interior_domain') == 'solid' else 2,
-                'entities': req.get('all_entities', [{'dimension': d, 'tag': t} for d, t in batch.get('entities', [])]),
+                'entities': req.get('all_entities') or all_model_entities or [{'dimension': d, 'tag': t} for d, t in batch.get('entities', [])],
                 'regions': req.get('adf_regions', []),
             }
             batch = attach_adf_to_batch(
@@ -566,8 +620,8 @@ def sample_geometry_batch(requests):
                 causal_windows=int(st_cfg.get('causal_windows', 8)),
                 seed=req.get('seed', 42),
             )
-        outputs[idx] = batch
-    return outputs
+        final_outputs.append(batch)
+    return final_outputs
 
 
 if __name__ == '__main__':

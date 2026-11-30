@@ -57,7 +57,12 @@ def _prepare(batches, base_setup, configurations, file_format, fail_fast):
     core_fields = ('schema_version', 'scope', 'regions', 'source_hash', 'translation',
                    'rotation_axis', 'rotation_angle', 'angle_units', 'scale', 'pivot', 'order', 'frame',
                    'geo_parameters', 'geo_overrides', 'region_transforms')
-    core = {key: value for key, value in base_setup.items() if key in core_fields}
+    core = {key: deepcopy(value) for key, value in base_setup.items() if key in core_fields}
+    if 'region_transforms' in core:
+        core['region_transforms'] = [
+            s for s in core['region_transforms']
+            if not str(s.get('step_id', '')).startswith('design:')
+        ]
     _json(base_setup)
     identities, plan = set(), []
     from .parameter_design import _apply_value
@@ -93,7 +98,8 @@ def _prepare(batches, base_setup, configurations, file_format, fail_fast):
                         or isinstance(domain, tuple) and not domain[0] <= value <= domain[1]):
                     raise ValueError('Configuration parameter is outside its declared design values.')
                 _apply_value(expected, target, value)
-            if any(scalar.get(key) != value for key, value in expected.items()):
+            scalar_core = {k: v for k, v in scalar.items() if k != 'design_configuration'}
+            if scalar_core != expected:
                 raise ValueError('Configuration transform differs from the base setup and declared parameters.')
         else:
             raise ValueError('Sweep export requires a declared parameter design in its base setup.')
@@ -120,9 +126,11 @@ def input_fingerprint(batches):
         encoded = json.dumps(metadata, sort_keys=True, ensure_ascii=False, allow_nan=False).encode('utf-8')
         digest.update(len(encoded).to_bytes(8, 'little')); digest.update(encoded)
         fields = [('coordinates', '<f8'), ('entity_tags', '<i4'), ('normals', '<f8')]
-        for extra in ('weights', 'tangents', 'boundary_distances'):
-            if extra in batch:
-                fields.append((extra, '<f8'))
+        for extra in ARRAY_FIELDS:
+            if extra in ('coordinates', 'entity_tags', 'normals'):
+                continue
+            if extra in batch and batch[extra] is not None:
+                fields.append((extra, '<i4' if extra == 'time_window_index' else '<f8'))
         for field, dtype in fields:
             digest.update(field.encode('ascii'))
             if field not in batch:
@@ -181,7 +189,8 @@ def resume_sweep(batches, base_setup, configurations, source, destination, *,
     reuse = {record['id']: (source / record['filename'], run['checksums'][record['id']])
              for record in run['completed']}
     return _run_sweep(batches, base_setup, plan, destination, manifest['format'], fail_fast,
-                      cancelled, progress, fingerprint, reuse, str(source))
+                      cancelled, progress, fingerprint, reuse, str(source),
+                      float_dtype=manifest.get('float_dtype', 'float64'))
 
 
 def _callbacks(cancelled, progress):
@@ -214,11 +223,20 @@ def export_sweep(batches, base_setup, configurations, destination, *,
     if consolidated and manifest['status'] == 'complete':
         from .sweep_container import export_consolidated_sweep
         bundle_name = f'sweep_bundle.{file_format}'
-        export_consolidated_sweep(destination, Path(destination) / bundle_name,
-                                  require_integrity=True, float_dtype=float_dtype, cancelled=cancelled)
-        manifest['consolidated_bundle'] = bundle_name
-        manifest['integrity']['consolidated_bundle'] = file_integrity(Path(destination) / bundle_name)
-        _write_json(Path(destination) / 'manifest.json', manifest)
+        try:
+            export_consolidated_sweep(destination, Path(destination) / bundle_name,
+                                      require_integrity=True, float_dtype=float_dtype, cancelled=cancelled)
+            manifest['consolidated_bundle'] = bundle_name
+            manifest['integrity']['consolidated_bundle'] = file_integrity(Path(destination) / bundle_name)
+            _write_json(Path(destination) / 'manifest.json', manifest)
+        except BaseException as err:
+            manifest['status'] = 'cancelled' if isinstance(err, InterruptedError) else 'failed'
+            manifest['all_outputs_complete'] = False
+            try:
+                _write_json(Path(destination) / 'manifest.json', manifest)
+            except Exception:
+                pass
+            raise
     return manifest
 
 
@@ -241,6 +259,8 @@ def _run_sweep(batches, base_setup, plan, destination, file_format, fail_fast,
                 'source_hash': base_setup['source_hash'], 'datasets': summary,
                 'fail_fast': fail_fast, 'elapsed_seconds': 0.,
                 'plan': 'configurations.json', 'results': 'results.jsonl'}
+    if float_dtype != 'float64':
+        manifest['float_dtype'] = float_dtype
     current_id = None
     current_error = None
 

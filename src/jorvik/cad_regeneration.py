@@ -5,17 +5,20 @@ import math
 from pathlib import Path
 import re
 import tempfile
+import threading
 
 _COMMENT_BLOCK = re.compile(r'/\*.*?\*/', re.DOTALL)
 _COMMENT_LINE = re.compile(r'//[^\n]*')
 _ASSIGNMENT = re.compile(
     r'^(?P<indent>\s*)(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*'
-    r'(?P<value>[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*;(?P<tail>\s*(?://.*)?)$',
+    r'(?P<value>[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*;'
+    r'(?P<tail>(?:[ \t]|//[^\n]*|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)*)$',
     re.MULTILINE,
 )
 _DEFINE_CONSTANT = re.compile(
     r'(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*\{\s*'
-    r'(?P<value>[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\b',
+    r'(?P<value>[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(?![0-9A-Za-z_.])'
+    r'(?=\s*(?:,\s*[A-Za-z_]|\}))',
 )
 
 
@@ -134,13 +137,14 @@ def verify_topology_consistency(base_geometry, regenerated_geometry, batches=())
 
 
 _BASE_GEOMETRY_CACHE = {}
+_REGEN_LOCK = threading.Lock()
 
 
 def regenerate_batches(batches, overrides, *, base_geometry=None):
     """Regenerate .geo geometry with overrides and rerun each dataset's sampling recipe."""
     from .geometry import load_geometry
     from .sampling import sample_geometry_batch
-    from .sampling_recipe import FIELDS
+    from .sampling_recipe import FIELDS, _extract_optional_enrichments
     batches = list(batches)
     if not batches:
         raise ValueError('Generate samples before regenerating CAD configurations.')
@@ -162,62 +166,72 @@ def regenerate_batches(batches, overrides, *, base_geometry=None):
     text = raw_bytes.decode('utf-8', errors='replace')
     modified_text = apply_geo_overrides_text(text, overrides)
     cache_key = (str(source_path), digest)
-    if base_geometry is not None:
-        reference_geometry = base_geometry
-    elif cache_key in _BASE_GEOMETRY_CACHE:
-        reference_geometry = _BASE_GEOMETRY_CACHE[cache_key]
-    else:
-        reference_geometry = load_geometry(source_path)
-        if len(_BASE_GEOMETRY_CACHE) >= 16:
-            _BASE_GEOMETRY_CACHE.pop(next(iter(_BASE_GEOMETRY_CACHE)))
-        _BASE_GEOMETRY_CACHE[cache_key] = reference_geometry
-    with tempfile.TemporaryDirectory(prefix='jorvik-regen-') as tmpdir:
-        tmpdir_path = Path(tmpdir)
-        for dep in reference_geometry.get('source_dependencies', []):
-            rel_posix = dep['path']
-            src_dep = (source_path.parent / rel_posix).resolve()
-            if src_dep.is_file():
-                dst_dep = (tmpdir_path / rel_posix).resolve()
-                dst_dep.parent.mkdir(parents=True, exist_ok=True)
-                dst_dep.write_bytes(src_dep.read_bytes())
-        temp_geo = tmpdir_path / source_path.name
-        temp_geo.write_text(modified_text, encoding='utf-8')
-        temp_hash = hashlib.sha256(temp_geo.read_bytes()).hexdigest()
-        regenerated_geometry = load_geometry(temp_geo)
-        verify_topology_consistency(reference_geometry, regenerated_geometry, batches)
-        regenerated_geometry['source'] = str(source_path)
-        regenerated_geometry['source_hash'] = digest
-        regenerated_geometry['document'] = first['document']
-        regenerated_geometry['geo_overrides'] = deepcopy(overrides)
-        requests = []
-        for batch in batches:
-            request = {
-                'source': str(temp_geo),
-                'source_hash': temp_hash,
-                'document': first['document'],
-                'source_format': 'geo',
-                'import_options': regenerated_geometry['import_options'],
-            }
-            defaults = {'resolution': 32, 'compute_mode': 'reproducible', 'cpu_threads': 1}
-            for field in FIELDS:
-                request[field] = deepcopy(batch[field] if field in batch else defaults[field])
-            request['count'] = batch.get('requested_count', request['count'])
-            if 'boundary_region' in batch:
-                snapshot = deepcopy(batch['boundary_region'])
-                snapshot['source_hash'] = temp_hash
-                request['boundary_region'] = snapshot
-            if 'refinement' in batch:
-                request['refinement'] = deepcopy(batch['refinement'])
-            requests.append(request)
-        sampled_results = sample_geometry_batch(requests)
-        regenerated_batches = []
-        for batch, fresh in zip(batches, sampled_results):
-            fresh['source'] = str(source_path)
-            fresh['source_hash'] = digest
-            if 'boundary_region' in fresh and 'boundary_region' in batch:
-                fresh['boundary_region']['source_hash'] = digest
-            if 'colour' in batch:
-                fresh['colour'] = batch['colour']
-            fresh['cad_regeneration'] = {'parameters': deepcopy(overrides)}
-            regenerated_batches.append(fresh)
-        return regenerated_batches, regenerated_geometry
+    with _REGEN_LOCK:
+        if base_geometry is not None:
+            reference_geometry = base_geometry
+        elif cache_key in _BASE_GEOMETRY_CACHE:
+            reference_geometry = _BASE_GEOMETRY_CACHE[cache_key]
+        else:
+            reference_geometry = load_geometry(source_path)
+            if len(_BASE_GEOMETRY_CACHE) >= 16:
+                _BASE_GEOMETRY_CACHE.pop(next(iter(_BASE_GEOMETRY_CACHE)))
+            _BASE_GEOMETRY_CACHE[cache_key] = reference_geometry
+        with tempfile.TemporaryDirectory(prefix='jorvik-regen-') as tmpdir:
+            tmpdir_path = Path(tmpdir)
+            for dep in reference_geometry.get('source_dependencies', []):
+                rel_posix = dep['path']
+                src_dep = (source_path.parent / rel_posix).resolve()
+                if src_dep.is_file():
+                    dst_dep = (tmpdir_path / rel_posix).resolve()
+                    dst_dep.parent.mkdir(parents=True, exist_ok=True)
+                    dst_dep.write_bytes(src_dep.read_bytes())
+            temp_geo = tmpdir_path / source_path.name
+            temp_geo.write_text(modified_text, encoding='utf-8')
+            temp_hash = hashlib.sha256(temp_geo.read_bytes()).hexdigest()
+            regenerated_geometry = load_geometry(temp_geo)
+            verify_topology_consistency(reference_geometry, regenerated_geometry, batches)
+            regenerated_geometry['source'] = str(source_path)
+            regenerated_geometry['source_hash'] = digest
+            regenerated_geometry['document'] = first['document']
+            regenerated_geometry['geo_overrides'] = deepcopy(overrides)
+            requests = []
+            for batch in batches:
+                request = {
+                    'source': str(temp_geo),
+                    'source_hash': temp_hash,
+                    'document': first['document'],
+                    'source_format': 'geo',
+                    'import_options': regenerated_geometry['import_options'],
+                }
+                for opt_key in ('coordinate_units', 'source_dependencies'):
+                    if opt_key in regenerated_geometry:
+                        request[opt_key] = deepcopy(regenerated_geometry[opt_key])
+                defaults = {'resolution': 32, 'compute_mode': 'reproducible', 'cpu_threads': 1}
+                for field in FIELDS:
+                    request[field] = deepcopy(batch[field] if field in batch else defaults[field])
+                request['count'] = batch.get('requested_count', request['count'])
+                if 'boundary_region' in batch:
+                    snapshot = deepcopy(batch['boundary_region'])
+                    snapshot['source_hash'] = temp_hash
+                    request['boundary_region'] = snapshot
+                if 'refinement' in batch:
+                    request['refinement'] = deepcopy(batch['refinement'])
+                _extract_optional_enrichments(batch, request)
+                if request.get('include_adf') or request.get('singularity_refinement'):
+                    request['all_entities'] = [
+                        {'dimension': e['dimension'], 'tag': e['tag']}
+                        for e in regenerated_geometry.get('entities', [])
+                    ]
+                requests.append(request)
+            sampled_results = sample_geometry_batch(requests)
+            regenerated_batches = []
+            for batch, fresh in zip(batches, sampled_results):
+                fresh['source'] = str(source_path)
+                fresh['source_hash'] = digest
+                if 'boundary_region' in fresh and 'boundary_region' in batch:
+                    fresh['boundary_region']['source_hash'] = digest
+                if 'colour' in batch:
+                    fresh['colour'] = batch['colour']
+                fresh['cad_regeneration'] = {'parameters': deepcopy(overrides)}
+                regenerated_batches.append(fresh)
+            return regenerated_batches, regenerated_geometry

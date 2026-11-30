@@ -360,9 +360,11 @@ function pickAt(x,y){
       const sx=ax+t*dx,sy=ay+t*dy,pixels=Math.hypot(x-sx,y-sy);
       if(pixels>6)continue;
       const u=projectionMode==='orthographic'?t:(t/(-b.z))/((1-t)/(-a.z)+t/(-b.z));
-      const point=a.clone().lerp(b,u).applyMatrix4(camera.matrixWorld);
+      const eyePt=a.clone().lerp(b,u);
+      const point=eyePt.clone().applyMatrix4(camera.matrixWorld);
       if(activeClipPlane&&activeClipPlane.distanceToPoint(point)<0)continue;
-      candidates.push({object,point,sx,sy,pixels,distance:point.distanceTo(camera.position)});
+      const distance=projectionMode==='orthographic'?-eyePt.z:point.distanceTo(camera.position);
+      candidates.push({object,point,sx,sy,pixels,distance});
     }
   }
   candidates.sort((a,b)=>a.pixels-b.pixels||a.distance-b.distance);
@@ -377,8 +379,16 @@ function pickSamplePointAt(x,y){
   if(!sampleStyle.visible||!sampleObjects.length)return null;
   const rect=renderer.domElement.getBoundingClientRect();
   scene.updateMatrixWorld(true);camera.updateMatrixWorld(true);
+  const visibleFaces=faces.filter(o=>o.visible);
+  const frontSurface=(sx,sy)=>{
+    setRaycasterFromScreen(new THREE.Vector2((sx-rect.left)/rect.width*2-1,1-(sy-rect.top)/rect.height*2));
+    return raycaster.intersectObjects(visibleFaces,false).find(hit=>{
+      if(activeClipPlane&&activeClipPlane.distanceToPoint(hit.point)<0)return false;
+      const z=hit.point.clone().project(camera).z;return z>=-1&&z<=1;
+    });
+  };
   let best=null;
-  const pt=new THREE.Vector3(),ndc=new THREE.Vector3();
+  const pt=new THREE.Vector3(),eyePt=new THREE.Vector3(),ndc=new THREE.Vector3();
   const threshold=Math.max(6,sampleStyle.size*0.75);
   for(const obj of sampleObjects){
     if(!obj.visible)continue;
@@ -391,6 +401,13 @@ function pickSamplePointAt(x,y){
       const sx=rect.left+(ndc.x+1)*rect.width/2,sy=rect.top+(1-ndc.y)*rect.height/2;
       const pixels=Math.hypot(x-sx,y-sy);
       if(pixels<=threshold&&(!best||pixels<best.pixels)){
+        if(!sampleStyle.through&&visibleFaces.length){
+          eyePt.copy(pt).applyMatrix4(camera.matrixWorldInverse);
+          const dist=projectionMode==='orthographic'?-eyePt.z:pt.distanceTo(camera.position);
+          const surf=frontSurface(sx,sy);
+          const eps=Math.max(dist,camera.near)*1e-5;
+          if(surf&&dist>surf.distance+eps)continue;
+        }
         best={label:obj.userData.label,index:i,point:pt.clone(),pixels};
       }
     }

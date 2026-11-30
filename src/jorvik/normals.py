@@ -10,7 +10,7 @@ def _unavailable(reason, status='unavailable'):
     return {'normal_status': status, 'normal_note': reason}
 
 
-def boundary_normals(gmsh, dimension, points, point_tags, target):
+def boundary_normals(gmsh, dimension, points, point_tags, target, *, meshed_state=None, mode='reproducible'):
     if target == 'interior':
         return _unavailable('Interior samples have no outward boundary normal.', 'not_applicable')
     if dimension == 1 and gmsh.model.getEntities(3):
@@ -31,11 +31,15 @@ def boundary_normals(gmsh, dimension, points, point_tags, target):
     occ_parents = {tag for dim, tag in gmsh.model.occ.getEntities(parent_dim)}
     mesh_parents = set(parents.values()) - occ_parents if dimension == 2 else set()
     try:
-        if mesh_parents:
+        if mesh_parents and (meshed_state is None or meshed_state.get('dim', 0) < 3):
             # Built-in volumes do not implement isInside(3). The separate volume
             # mesh validates orientation numerically, including holes/cavities.
+            if mode == 'multicore':
+                gmsh.option.setNumber('Mesh.Algorithm3D', 10)
             gmsh.model.mesh.generate(3)
             gmsh.model.mesh.setOrder(1)
+            if meshed_state is not None:
+                meshed_state['dim'] = 3
         normals = np.empty_like(points, dtype=float)
         planes = {}
         for tag, parent in parents.items():
@@ -130,4 +134,11 @@ def validate_normals(batch, *, normals=None, tags=None):
                 raise ValueError('Parent plane normals must be finite unit vectors.')
             if not np.allclose(normals[tags == int(tag)] @ plane, 0., atol=1e-6):
                 raise ValueError('Boundary co-normals must lie in their parent plane.')
+    if 'partner_normals' in batch and batch['partner_normals'] is not None:
+        p_normals = np.asarray(batch['partner_normals'], dtype=float)
+        if p_normals.shape != (batch['count'], 3) or not np.isfinite(p_normals).all():
+            raise ValueError('Partner boundary normals must be finite unit vectors, one per point.')
+        p_lengths = np.linalg.norm(p_normals, axis=1)
+        if not np.allclose(p_lengths, 1.0, rtol=1e-6, atol=1e-8):
+            raise ValueError('Partner boundary normals must be finite unit vectors, one per point.')
     return normals

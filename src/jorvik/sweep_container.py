@@ -4,10 +4,15 @@ from pathlib import Path
 import re
 import numpy as np
 import xarray as xr
-from .export import atomic_write
+from .export import (
+    ARRAY_FIELDS, _OPTIONAL_1D_FLOAT_FIELDS, _OPTIONAL_3D_VEC_FIELDS,
+    _OPTIONAL_2D_REG_FIELDS, _OPTIONAL_3D_REG_FIELDS, _to_netcdf3, atomic_write,
+)
 from .sweep_results import inspect_sweep, iter_sweep_datasets
 
 _RESERVED_GROUPS = {'parameters', 'configurations', 'regions', 'xyz', 'configuration', 'parameter', 'point'}
+_VEC3_VARS = ('normals', 'tangents', *_OPTIONAL_3D_VEC_FIELDS)
+_SCALAR1D_VARS = ('weights', 'boundary_distances', *_OPTIONAL_1D_FLOAT_FIELDS)
 
 
 def _safe_region_keys(labels):
@@ -28,13 +33,34 @@ def _safe_region_keys(labels):
     return mapping
 
 
-def to_datatree(path, *, allow_partial=False, require_integrity=False):
+def _var_dims(field, *, ragged, config_dim='configuration', point_dim='point', reg_dim='adf_region'):
+    prefix = () if ragged else (config_dim,)
+    if field in _VEC3_VARS:
+        return (*prefix, point_dim, 'xyz')
+    if field in _SCALAR1D_VARS or field == 'time_window_index':
+        return (*prefix, point_dim)
+    if field in _OPTIONAL_2D_REG_FIELDS:
+        return (*prefix, point_dim, reg_dim)
+    if field in _OPTIONAL_3D_REG_FIELDS:
+        return (*prefix, point_dim, reg_dim, 'xyz')
+    return (*prefix, point_dim)
+
+
+def to_datatree(path, *, allow_partial=False, require_integrity=False, cancelled=None):
     """Load a sweep directory or consolidated bundle (.nc / .npz) into an xarray.DataTree."""
     path = Path(path).resolve()
     if path.is_file():
         return load_consolidated_sweep(path)
     run = inspect_sweep(path, allow_partial=allow_partial, require_integrity=require_integrity)
-    configurations = list(iter_sweep_datasets(path, allow_partial=allow_partial, require_integrity=require_integrity))
+    configurations = []
+    iterator = iter_sweep_datasets(path, allow_partial=allow_partial, require_integrity=require_integrity)
+    try:
+        for item in iterator:
+            if cancelled is not None and cancelled():
+                raise InterruptedError('Consolidated sweep export cancelled while reading configurations.')
+            configurations.append(item)
+    finally:
+        iterator.close()
     if not configurations:
         raise ValueError('No completed sweep configurations are available to build a DataTree.')
     return _datatree_from_configurations(run['manifest'], configurations)
@@ -92,21 +118,28 @@ def _datatree_from_configurations(manifest, configurations):
             region_batches = [item['datasets'][index] for item in configurations]
             coords = np.stack([np.asarray(b['coordinates'], dtype=np.float64) for b in region_batches], axis=0)
             tags = np.stack([np.asarray(b['entity_tags'], dtype=np.int32) for b in region_batches], axis=0)
-            meta = {k: v for k, v in region_batches[0].items()
-                    if k not in ('coordinates', 'entity_tags', 'normals', 'weights', 'tangents', 'boundary_distances')}
+            meta = {k: v for k, v in region_batches[0].items() if k not in ARRAY_FIELDS}
             data_vars = {
                 'coordinates': xr.DataArray(coords, dims=('configuration', 'point', 'xyz')),
                 'entity_tags': xr.DataArray(tags, dims=('configuration', 'point')),
             }
-            if all('normals' in b for b in region_batches):
-                normals = np.stack([np.asarray(b['normals'], dtype=np.float64) for b in region_batches], axis=0)
-                data_vars['normals'] = xr.DataArray(normals, dims=('configuration', 'point', 'xyz'))
-            if all('weights' in b for b in region_batches):
-                weights = np.stack([np.asarray(b['weights'], dtype=np.float64) for b in region_batches], axis=0)
-                data_vars['weights'] = xr.DataArray(weights, dims=('configuration', 'point'))
-            if all('boundary_distances' in b for b in region_batches):
-                distances = np.stack([np.asarray(b['boundary_distances'], dtype=np.float64) for b in region_batches], axis=0)
-                data_vars['boundary_distances'] = xr.DataArray(distances, dims=('configuration', 'point'))
+            for field in ARRAY_FIELDS:
+                if field in ('coordinates', 'entity_tags'):
+                    continue
+                if all(field in b and b[field] is not None for b in region_batches):
+                    dt = np.int32 if field == 'time_window_index' else np.float64
+                    stacked = np.stack([np.asarray(b[field], dtype=dt) for b in region_batches], axis=0)
+                    data_vars[field] = xr.DataArray(stacked, dims=_var_dims(field, ragged=False))
+                else:
+                    status_key = {
+                        'normals': 'normal_status',
+                        'weights': 'weight_status',
+                        'boundary_distances': 'distance_status',
+                        'adf_distances': 'adf_status',
+                        'mean_curvature': 'curvature_status',
+                    }.get(field)
+                    if status_key and meta.get(status_key) == 'available':
+                        meta[status_key] = 'unavailable'
             tree_dict[f'/regions/{safe_key}'] = xr.Dataset(
                 data_vars=data_vars,
                 coords={'configuration': config_ids, 'xyz': ['x', 'y', 'z']},
@@ -123,18 +156,20 @@ def _datatree_from_configurations(manifest, configurations):
             for index, batch in enumerate(item['datasets']):
                 label = batch['label']
                 safe_key = key_map[label]
-                meta = {k: v for k, v in batch.items()
-                        if k not in ('coordinates', 'entity_tags', 'normals', 'weights', 'tangents', 'boundary_distances')}
+                meta = {k: v for k, v in batch.items() if k not in ARRAY_FIELDS}
                 data_vars = {
                     'coordinates': xr.DataArray(np.asarray(batch['coordinates'], dtype=np.float64), dims=('point', 'xyz')),
                     'entity_tags': xr.DataArray(np.asarray(batch['entity_tags'], dtype=np.int32), dims=('point',)),
                 }
-                if 'normals' in batch:
-                    data_vars['normals'] = xr.DataArray(np.asarray(batch['normals'], dtype=np.float64), dims=('point', 'xyz'))
-                if 'weights' in batch:
-                    data_vars['weights'] = xr.DataArray(np.asarray(batch['weights'], dtype=np.float64), dims=('point',))
-                if 'boundary_distances' in batch:
-                    data_vars['boundary_distances'] = xr.DataArray(np.asarray(batch['boundary_distances'], dtype=np.float64), dims=('point',))
+                for field in ARRAY_FIELDS:
+                    if field in ('coordinates', 'entity_tags'):
+                        continue
+                    if field in batch and batch[field] is not None:
+                        dt = np.int32 if field == 'time_window_index' else np.float64
+                        data_vars[field] = xr.DataArray(
+                            np.asarray(batch[field], dtype=dt),
+                            dims=_var_dims(field, ragged=True),
+                        )
                 tree_dict[f'/configurations/{cid}/regions/{safe_key}'] = xr.Dataset(
                     data_vars=data_vars,
                     coords={'xyz': ['x', 'y', 'z']},
@@ -159,14 +194,14 @@ def export_consolidated_sweep(sweep_dir, destination, *, allow_partial=False,
     suffix = destination.suffix.lower()
     if suffix not in ('.nc', '.npz'):
         raise ValueError('Choose a NetCDF (.nc) or NumPy (.npz) consolidated sweep file.')
-    tree = to_datatree(sweep_dir, allow_partial=allow_partial, require_integrity=require_integrity)
+    tree = to_datatree(sweep_dir, allow_partial=allow_partial, require_integrity=require_integrity, cancelled=cancelled)
     flat_vars, flat_coords, node_records = {}, {'xyz': ['x', 'y', 'z']}, []
     flat_coords['_gs_configuration'] = tree.coords['configuration'].values
     flat_coords['_gs_parameter'] = tree['parameters'].coords['parameter'].values
     flat_coords['_gs_parameter_units'] = xr.DataArray(
         tree['parameters'].coords['units'].values, dims=('_gs_parameter',))
     flat_vars['_gs_parameter_values'] = xr.DataArray(
-        tree['parameters']['values'].values.astype(target_dtype, copy=False),
+        tree['parameters']['values'].values.astype(np.float64, copy=False),
         dims=('_gs_configuration', '_gs_parameter'))
     ragged = bool(tree.attrs.get('ragged', 0))
     if not ragged:
@@ -175,6 +210,7 @@ def export_consolidated_sweep(sweep_dir, destination, *, allow_partial=False,
                 raise InterruptedError('Consolidated sweep export cancelled at region checkpoint.')
             ds = node.to_dataset()
             pdim = f'_gs_points_{index}'
+            rdim = f'_gs_adf_reg_{index}'
             prefix = f'_gs_r{index}_'
             flat_vars[prefix + 'coordinates'] = xr.DataArray(
                 ds['coordinates'].values.astype(target_dtype, copy=False),
@@ -190,12 +226,14 @@ def export_consolidated_sweep(sweep_dir, destination, *, allow_partial=False,
                 'coordinates': prefix + 'coordinates',
                 'entity_tags': prefix + 'entity_tags',
             }
-            for field, dims in (('normals', ('_gs_configuration', pdim, 'xyz')),
-                                ('weights', ('_gs_configuration', pdim)),
-                                ('boundary_distances', ('_gs_configuration', pdim))):
+            for field in ARRAY_FIELDS:
+                if field in ('coordinates', 'entity_tags'):
+                    continue
                 if field in ds:
+                    dims = _var_dims(field, ragged=False, config_dim='_gs_configuration', point_dim=pdim, reg_dim=rdim)
+                    dt = np.int32 if field == 'time_window_index' else target_dtype
                     flat_coords[prefix + field] = xr.DataArray(
-                        ds[field].values.astype(target_dtype, copy=False), dims=dims)
+                        ds[field].values.astype(dt, copy=False), dims=dims)
                     entry[field] = prefix + field
             node_records.append(entry)
     else:
@@ -206,6 +244,7 @@ def export_consolidated_sweep(sweep_dir, destination, *, allow_partial=False,
             for safe_key, rnode in cnode['regions'].children.items():
                 ds = rnode.to_dataset()
                 pdim = f'_gs_points_{slot}'
+                rdim = f'_gs_adf_reg_{slot}'
                 prefix = f'_gs_c{slot}_'
                 slot += 1
                 flat_vars[prefix + 'coordinates'] = xr.DataArray(
@@ -222,12 +261,14 @@ def export_consolidated_sweep(sweep_dir, destination, *, allow_partial=False,
                     'coordinates': prefix + 'coordinates',
                     'entity_tags': prefix + 'entity_tags',
                 }
-                for field, dims in (('normals', (pdim, 'xyz')),
-                                    ('weights', (pdim,)),
-                                    ('boundary_distances', (pdim,))):
+                for field in ARRAY_FIELDS:
+                    if field in ('coordinates', 'entity_tags'):
+                        continue
                     if field in ds:
+                        dims = _var_dims(field, ragged=True, point_dim=pdim, reg_dim=rdim)
+                        dt = np.int32 if field == 'time_window_index' else target_dtype
                         flat_coords[prefix + field] = xr.DataArray(
-                            ds[field].values.astype(target_dtype, copy=False), dims=dims)
+                            ds[field].values.astype(dt, copy=False), dims=dims)
                         entry[field] = prefix + field
                 node_records.append(entry)
     bundle_meta = {
@@ -248,7 +289,7 @@ def export_consolidated_sweep(sweep_dir, destination, *, allow_partial=False,
     try:
         def write(temporary):
             if suffix == '.nc':
-                flat_ds.to_netcdf(temporary, engine='scipy', format='NETCDF3_64BIT')
+                _to_netcdf3(flat_ds, temporary)
             else:
                 arrays = {name: var.values for name, var in flat_ds.variables.items()}
                 arrays['_gs_bundle'] = np.asarray(bundle_json)
@@ -276,9 +317,11 @@ def load_consolidated_sweep(path):
         raise ValueError('Unsupported consolidated sweep file format.')
     if not isinstance(bundle, dict) or bundle.get('kind') != 'jorvik_consolidated_sweep' or bundle.get('schema_version') != 1:
         raise ValueError('Invalid consolidated sweep bundle metadata.')
-    config_ids = [str(v) for v in arrays['_gs_configuration'].tolist()]
-    param_names = [str(v) for v in arrays['_gs_parameter'].tolist()]
-    param_units = [str(v) for v in arrays['_gs_parameter_units'].tolist()]
+    def _str_list(arr):
+        return [v.decode('utf-8') if isinstance(v, (bytes, np.bytes_)) else str(v) for v in arr.tolist()]
+    config_ids = _str_list(arrays['_gs_configuration'])
+    param_names = _str_list(arrays['_gs_parameter'])
+    param_units = _str_list(arrays['_gs_parameter_units'])
     param_values = np.asarray(arrays['_gs_parameter_values'], dtype=np.float64)
     ragged = bool(bundle.get('ragged', 0))
     root_ds = xr.Dataset(
@@ -314,11 +357,11 @@ def load_consolidated_sweep(path):
                 'coordinates': xr.DataArray(arrays[entry['coordinates']], dims=('configuration', 'point', 'xyz')),
                 'entity_tags': xr.DataArray(arrays[entry['entity_tags']], dims=('configuration', 'point')),
             }
-            for field, dims in (('normals', ('configuration', 'point', 'xyz')),
-                                ('weights', ('configuration', 'point')),
-                                ('boundary_distances', ('configuration', 'point'))):
-                if field in entry:
-                    data_vars[field] = xr.DataArray(arrays[entry[field]], dims=dims)
+            for field in ARRAY_FIELDS:
+                if field in ('coordinates', 'entity_tags'):
+                    continue
+                if field in entry and entry[field] in arrays:
+                    data_vars[field] = xr.DataArray(arrays[entry[field]], dims=_var_dims(field, ragged=False))
             tree_dict[entry['path']] = xr.Dataset(
                 data_vars=data_vars,
                 coords={'configuration': config_ids, 'xyz': ['x', 'y', 'z']},
@@ -334,11 +377,11 @@ def load_consolidated_sweep(path):
                 'coordinates': xr.DataArray(arrays[entry['coordinates']], dims=('point', 'xyz')),
                 'entity_tags': xr.DataArray(arrays[entry['entity_tags']], dims=('point',)),
             }
-            for field, dims in (('normals', ('point', 'xyz')),
-                                ('weights', ('point',)),
-                                ('boundary_distances', ('point',))):
-                if field in entry:
-                    data_vars[field] = xr.DataArray(arrays[entry[field]], dims=dims)
+            for field in ARRAY_FIELDS:
+                if field in ('coordinates', 'entity_tags'):
+                    continue
+                if field in entry and entry[field] in arrays:
+                    data_vars[field] = xr.DataArray(arrays[entry[field]], dims=_var_dims(field, ragged=True))
             tree_dict[entry['path']] = xr.Dataset(
                 data_vars=data_vars,
                 coords={'xyz': ['x', 'y', 'z']},

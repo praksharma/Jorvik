@@ -39,9 +39,7 @@ def detect_singular_junctions(geometry, regions=None, *, angle_threshold_deg=30.
                     continue
                 low, high = gmsh.model.getParametrizationBounds(1, e_tag)
                 for idx_end, t_param in enumerate((float(low[0]), float(high[0]))):
-                    if idx_end >= len(down):
-                        break
-                    v_tag = int(down[idx_end])
+                    v_tag = int(down[min(idx_end, len(down) - 1)])
                     deriv = np.asarray(gmsh.model.getDerivative(1, e_tag, [t_param]), dtype=np.float64).reshape(3)
                     norm = float(np.linalg.norm(deriv))
                     if norm > 1e-12:
@@ -107,17 +105,38 @@ def detect_singular_junctions(geometry, regions=None, *, angle_threshold_deg=30.
             faces = [int(f) for f in upward]
             if len(faces) < 2:
                 continue
+            if len(faces) > 2:
+                sharp_creases.append([1, c_tag])
+                continue
             low, high = gmsh.model.getParametrizationBounds(1, c_tag)
             t_mid = 0.5 * (float(low[0]) + float(high[0]))
             mid_xyz = np.asarray(gmsh.model.getValue(1, c_tag, [t_mid]), dtype=np.float64).reshape(3)
+            edge_d = np.asarray(gmsh.model.getDerivative(1, c_tag, [t_mid]), dtype=np.float64).reshape(3)
+            edge_d_len = float(np.linalg.norm(edge_d))
+            edge_t = (edge_d / edge_d_len) if edge_d_len > 1e-12 else np.array([1.0, 0.0, 0.0])
             f_normals = []
-            for f_tag in faces[:2]:
+            f_inward = []
+            for f_tag in faces:
                 uv = gmsh.model.getParametrization(2, f_tag, mid_xyz)
                 n_vec = np.asarray(gmsh.model.getNormal(f_tag, uv), dtype=np.float64).reshape(3)
                 n_len = float(np.linalg.norm(n_vec))
                 if n_len > 1e-12:
-                    f_normals.append(n_vec / n_len)
-            if len(f_normals) == 2:
+                    n_unit = n_vec / n_len
+                    f_normals.append(n_unit)
+                    m_vec = np.cross(n_unit, edge_t)
+                    m_len = float(np.linalg.norm(m_vec))
+                    if m_len > 1e-12:
+                        m_unit = m_vec / m_len
+                        bb = gmsh.model.getBoundingBox(2, f_tag)
+                        f_center = 0.5 * (np.asarray(bb[:3], dtype=np.float64) + np.asarray(bb[3:], dtype=np.float64))
+                        if float(np.dot(m_unit, f_center - mid_xyz)) < 0.0:
+                            m_unit = -m_unit
+                        f_inward.append(m_unit)
+            if len(f_inward) == 2:
+                dot_in = float(np.clip(np.dot(f_inward[0], f_inward[1]), -1.0, 1.0))
+                if -dot_in < cos_thresh or abs(float(np.dot(f_normals[0], f_normals[1]))) < cos_thresh:
+                    sharp_creases.append([1, c_tag])
+            elif len(f_normals) == 2:
                 if abs(float(np.dot(f_normals[0], f_normals[1]))) < cos_thresh:
                     sharp_creases.append([1, c_tag])
 
@@ -145,6 +164,7 @@ def detect_singular_junctions(geometry, regions=None, *, angle_threshold_deg=30.
 
 def _importance_subsample(pool_batch, unnormalized_density, target_count, seed):
     """Draw target_count points without replacement from pool_batch weighted by unnormalized_density."""
+    from .export import ARRAY_FIELDS
     q = np.asarray(unnormalized_density, dtype=np.float64)
     if q.ndim != 1 or len(q) != pool_batch['count'] or not np.isfinite(q).all() or np.any(q <= 0):
         raise ValueError('Importance density must be finite and strictly positive for all candidate points.')
@@ -156,10 +176,11 @@ def _importance_subsample(pool_batch, unnormalized_density, target_count, seed):
     result['count'] = int(target_count)
     result['coordinates'] = np.asarray(pool_batch['coordinates'], dtype=np.float64)[chosen].tolist()
     result['entity_tags'] = np.asarray(pool_batch['entity_tags'], dtype=int)[chosen].tolist()
-    if 'normals' in pool_batch and pool_batch.get('normal_status') == 'available':
-        result['normals'] = np.asarray(pool_batch['normals'], dtype=np.float64)[chosen].tolist()
-    if 'boundary_distances' in pool_batch and pool_batch.get('distance_status') == 'available':
-        result['boundary_distances'] = np.asarray(pool_batch['boundary_distances'], dtype=np.float64)[chosen].tolist()
+    for field in ARRAY_FIELDS:
+        if field in ('coordinates', 'entity_tags', 'weights'):
+            continue
+        if field in pool_batch and pool_batch[field] is not None:
+            result[field] = np.asarray(pool_batch[field])[chosen].tolist()
 
     domain_measure = float(pool_batch.get('domain_measure', float(target_count)))
     inv_q = 1.0 / q[chosen]
@@ -186,10 +207,15 @@ def sample_with_singularity_refinement(
     from .sampling import sample_geometry
 
     target_count = int(request['count'])
-    pool_count = max(target_count * int(pool_multiplier), target_count + 128)
-    pool_req = deepcopy(request)
+    pool_count = min(500000, max(target_count * int(pool_multiplier), target_count + 128))
+    pool_req = {
+        k: deepcopy(v) for k, v in request.items()
+        if k not in ('singularity_refinement', 'include_differential_geometry', 'include_adf', 'spacetime')
+    }
     pool_req['count'] = pool_count
+    pool_req['_allow_large_pool'] = True
     pool_batch = sample_geometry(pool_req)
+    pool_batch['requested_count'] = target_count
 
     sing = detect_singular_junctions(geometry, regions=regions, angle_threshold_deg=angle_threshold_deg)
     sing_pts = np.asarray(sing['singular_coordinates'], dtype=np.float64).reshape(-1, 3)
@@ -210,6 +236,11 @@ def sample_with_singularity_refinement(
     result['singularity_distances'] = dists[chosen].tolist()
     result['singularity_entities'] = sing['all_singular_entities']
     result['adaptive_mode'] = 'geometric_singularity'
+    result['singularity_refinement'] = {
+        'bias': float(bias),
+        'decay': float(decay),
+        **({'regions': deepcopy(regions)} if regions else {}),
+    }
     return result
 
 
@@ -239,10 +270,12 @@ def adaptive_residual_resample(
         raise ValueError('RAD hyperparameters require k >= 0 and c > 0.')
 
     target_count = int(request['count'])
-    pool_count = max(target_count * int(pool_multiplier), target_count + 128)
+    pool_count = min(500000, max(target_count * int(pool_multiplier), target_count + 128))
     pool_req = deepcopy(request)
     pool_req['count'] = pool_count
+    pool_req['_allow_large_pool'] = True
     pool_batch = sample_geometry(pool_req)
+    pool_batch['requested_count'] = target_count
     pool_xyz = np.asarray(pool_batch['coordinates'], dtype=np.float64)
 
     tree = cKDTree(probes)
@@ -276,6 +309,7 @@ def adaptive_residual_augment(existing_batch, candidate_batch, candidate_residua
     if m <= 0 or m > candidate_batch['count']:
         raise ValueError('add_count must be between 1 and candidate_batch count.')
 
+    from .export import ARRAY_FIELDS
     top_idx = np.argsort(res)[-m:][::-1]
     merged = deepcopy(existing_batch)
     old_n = int(existing_batch['count'])
@@ -289,16 +323,17 @@ def adaptive_residual_augment(existing_batch, candidate_batch, candidate_residua
         list(existing_batch['entity_tags'])
         + np.asarray(candidate_batch['entity_tags'], dtype=int)[top_idx].tolist()
     )
-    if existing_batch.get('normal_status') == 'available' and candidate_batch.get('normal_status') == 'available':
-        merged['normals'] = (
-            list(existing_batch['normals'])
-            + np.asarray(candidate_batch['normals'], dtype=np.float64)[top_idx].tolist()
-        )
-    if existing_batch.get('distance_status') == 'available' and candidate_batch.get('distance_status') == 'available':
-        merged['boundary_distances'] = (
-            list(existing_batch['boundary_distances'])
-            + np.asarray(candidate_batch['boundary_distances'], dtype=np.float64)[top_idx].tolist()
-        )
+    for field in ARRAY_FIELDS:
+        if field in ('coordinates', 'entity_tags', 'weights'):
+            continue
+        if field in existing_batch and existing_batch[field] is not None:
+            if field in candidate_batch and candidate_batch[field] is not None:
+                merged[field] = (
+                    list(existing_batch[field])
+                    + np.asarray(candidate_batch[field])[top_idx].tolist()
+                )
+            else:
+                merged.pop(field, None)
     if 'weights' in existing_batch and 'weights' in candidate_batch:
         w_cat = np.concatenate([
             np.asarray(existing_batch['weights'], dtype=np.float64),

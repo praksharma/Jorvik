@@ -3,6 +3,7 @@ from copy import deepcopy
 from functools import wraps
 from inspect import signature
 from PySide6.QtCore import Qt
+from .export import ARRAY_FIELDS
 
 
 def copy_records(value):
@@ -10,7 +11,7 @@ def copy_records(value):
     def visit(item):
         if isinstance(item, dict):
             for key, child in item.items():
-                if key in ('coordinates', 'entity_tags', 'normals', 'weights', 'tangents', 'boundary_distances'):
+                if key in ARRAY_FIELDS:
                     memo[id(child)] = child
                 else:
                     visit(child)
@@ -141,9 +142,20 @@ class HistoryActions:
         # and parametrisation references cannot retain a deleted label.
         state = self.edit_snapshot()
         state['areas'] = [row for row in state['areas'] if row[0]['label'] != label]
+        for row_area, _, _ in state['areas']:
+            if isinstance(row_area.get('pairing'), dict) and row_area['pairing'].get('partner_label') == label:
+                row_area.pop('pairing', None)
         if state['setup']:
             state['setup']['regions'] = [name for name in state['setup']['regions'] if name != label]
-            if state['setup']['scope'] == 'regions' and not state['setup']['regions']:
+            if 'region_transforms' in state['setup']:
+                kept_steps = []
+                for step in state['setup']['region_transforms']:
+                    rem = [r for r in step.get('regions', []) if r != label]
+                    if rem:
+                        step['regions'] = rem
+                        kept_steps.append(step)
+                state['setup']['region_transforms'] = kept_steps
+            if state['setup']['scope'] == 'regions' and not state['setup']['regions'] and not state['setup'].get('region_transforms'):
                 state['setup'] = None
         if state['selected'] == label:
             state.update(selected=None, isolate=False, context=False)

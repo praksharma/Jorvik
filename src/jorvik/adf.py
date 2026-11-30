@@ -30,8 +30,10 @@ def _entity_closest_points_and_distances(gmsh, dim, tag, points):
             ddc = (dc_plus - dc_minus) / np.maximum(t_plus - t_minus, 1e-15)[:, None]
             diff = c - points
             f_prime = np.einsum('ij,ij->i', diff, dc)
-            f_second = np.einsum('ij,ij->i', dc, dc) + np.einsum('ij,ij->i', diff, ddc)
-            step = np.where(np.abs(f_second) > 1e-14, f_prime / np.where(np.abs(f_second) > 1e-14, f_second, 1.0), 0.0)
+            gn_denom = np.einsum('ij,ij->i', dc, dc)
+            f_second = gn_denom + np.einsum('ij,ij->i', diff, ddc)
+            safe_hess = np.where(f_second > 1e-14, f_second, np.where(gn_denom > 1e-14, gn_denom, 1.0))
+            step = np.where((f_second > 1e-14) | (gn_denom > 1e-14), f_prime / safe_hess, 0.0)
             t = np.clip(t - np.clip(step, -2.0 * dt, 2.0 * dt), float(low[0]), float(high[0]))
         closest = np.asarray(gmsh.model.getValue(1, tag, t), dtype=np.float64).reshape(-1, 3)
         tangents = np.asarray(gmsh.model.getDerivative(1, tag, t), dtype=np.float64).reshape(-1, 3)
@@ -138,7 +140,7 @@ def transfinite_blending_weights(region_adfs, region_gradients=None, *, exponent
     if region_gradients is None:
         return w
     g_stack = np.stack([np.asarray(g, dtype=np.float64) for g in region_gradients], axis=1)  # (N, K, 3)
-    inv_d = np.where(~any_zero[:, None] & (d_stack > 1e-12), 1.0 / safe_d, 0.0)
+    inv_d = np.where(~any_zero[:, None] & (d_stack > 1e-14), 1.0 / safe_d, 0.0)
     scaled_g = g_stack * inv_d[:, :, None]  # grad(d_k) / d_k
     mean_scaled_g = np.einsum('nk,nkj->nj', w, scaled_g)  # sum_j w_j grad(d_j) / d_j
     grad_w = -mu * w[:, :, None] * (scaled_g - mean_scaled_g[:, None, :])
@@ -154,13 +156,15 @@ def evaluate_adf_bundle(geometry, points, regions=None, *, order=2.0, transfinit
     if points.ndim != 2 or points.shape[1] != 3 or not len(points) or not np.isfinite(points).all():
         raise ValueError('Points for ADF evaluation must be a finite non-empty N by 3 array.')
     active_regions = regions if regions is not None else geometry.get('regions', [])
-    if not active_regions:
-        dim = int(geometry['dimension'])
-        b_dim = 1 if dim == 2 else 2
-        entities = [[e['dimension'], e['tag']] for e in geometry.get('entities', []) if e['dimension'] == b_dim]
-        active_regions = [{'label': 'boundary', 'entities': entities}]
     gmsh = _load_geometry(geometry['source'], geometry['source_hash'])
     try:
+        if not active_regions:
+            dim = int(geometry['dimension'])
+            b_dim = 1 if dim == 2 else 2
+            entities = [[e['dimension'], e['tag']] for e in geometry.get('entities', []) if e['dimension'] == b_dim]
+            if not entities:
+                entities = [[b_dim, int(t)] for _, t in gmsh.model.getEntities(b_dim)]
+            active_regions = [{'label': 'boundary', 'entities': entities}]
         entity_cache = {}
         region_labels = []
         region_adfs = []
@@ -177,12 +181,15 @@ def evaluate_adf_bundle(geometry, points, regions=None, *, order=2.0, transfinit
                 d_e, g_e = entity_cache[(dim, tag)]
                 d_list.append(d_e)
                 g_list.append(g_e)
-            d_stack = np.stack(d_list, axis=1)
-            g_stack = np.stack(g_list, axis=1)
-            argmin = np.argmin(d_stack, axis=1)
-            idx_rows = np.arange(len(points))
-            r_adf = d_stack[idx_rows, argmin]
-            r_grad = g_stack[idx_rows, argmin, :]
+            if len(active_regions) == 1 and len(d_list) > 1:
+                r_adf, r_grad = r_equivalence_join(d_list, g_list, order=order)
+            else:
+                d_stack = np.stack(d_list, axis=1)
+                g_stack = np.stack(g_list, axis=1)
+                argmin = np.argmin(d_stack, axis=1)
+                idx_rows = np.arange(len(points))
+                r_adf = d_stack[idx_rows, argmin]
+                r_grad = g_stack[idx_rows, argmin, :]
             region_labels.append(label)
             region_adfs.append(r_adf)
             region_grads.append(r_grad)

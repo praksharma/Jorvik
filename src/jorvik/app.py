@@ -544,6 +544,7 @@ class MainWindow(HistoryActions, ProjectActions, QMainWindow):
         return report
 
     def copy_python_loader_snippet(self, label=None):
+        from .export import dataset_variable_name
         batches = [b for b in self.sampling.batches if (label is None or b['label'] == label)]
         if not batches and label in self.sampled_areas.areas:
             area, status = self.sampled_areas.areas[label]
@@ -558,8 +559,10 @@ class MainWindow(HistoryActions, ProjectActions, QMainWindow):
         ]
         for idx, b in enumerate(batches):
             lbl = b['label']
+            full_idx = next((i for i, item in enumerate(self.sampling.batches) if item.get('label') == lbl), idx)
+            var_name = dataset_variable_name(lbl, full_idx)
             lines.append(f'# Dataset: {lbl} ({b["count"]} points, method={b["method"]!r})')
-            lines.append(f'xyz_{idx} = np.asarray(ds[{lbl!r}].values, dtype=np.float64)  # shape ({b["count"]}, 3)')
+            lines.append(f'xyz_{idx} = np.asarray(ds[{var_name!r}].values, dtype=np.float64)  # shape ({b["count"]}, 3)')
             for attr_key, var_prefix in (
                 ('normals_coordinate', 'normals'),
                 ('weights_coordinate', 'weights'),
@@ -580,7 +583,7 @@ class MainWindow(HistoryActions, ProjectActions, QMainWindow):
                 }
                 if b.get(field_map[attr_key]) is not None:
                     lines.append(
-                        f'{var_prefix}_{idx} = np.asarray(ds.coords[ds[{lbl!r}].attrs[{attr_key!r}]].values)'
+                        f'{var_prefix}_{idx} = np.asarray(ds.coords[ds[{var_name!r}].attrs[{attr_key!r}]].values)'
                     )
         snippet = '\n'.join(lines) + '\n'
         clipboard = QApplication.clipboard()
@@ -627,15 +630,15 @@ class MainWindow(HistoryActions, ProjectActions, QMainWindow):
         self.recent_menu.addAction('Clear recent files', self.clear_recent_files)
 
     def open_recent_file(self, path):
+        if self.project_busy():
+            return False
         p = Path(path)
         if not p.is_file():
             QMessageBox.warning(self, 'Open recent', f'File no longer exists: {p}')
             return False
         ext = p.suffix.lower()
         if ext in ('.jorvik', '.gsproj'):
-            self.load_project_file(p)
-            self.record_recent_file(p)
-            return True
+            return bool(self.load_project_file(p))
         self.load_geometry(p)
         return True
 
@@ -665,7 +668,6 @@ class MainWindow(HistoryActions, ProjectActions, QMainWindow):
                 if ext in ('.jorvik', '.gsproj'):
                     event.acceptProposedAction()
                     self.load_project_file(p)
-                    self.record_recent_file(p)
                     return
                 if ext in ('.geo', '.step', '.stp', '.brep', '.iges', '.igs'):
                     event.acceptProposedAction()
@@ -740,6 +742,9 @@ class MainWindow(HistoryActions, ProjectActions, QMainWindow):
     def show_sampled_area(self, label):
         area, status = self.sampled_areas.areas[label]
         self.selected_area = label
+        if label in self.sampled_areas.items and self.sampled_areas.currentItem() is not self.sampled_areas.items[label]:
+            with QSignalBlocker(self.sampled_areas):
+                self.sampled_areas.setCurrentItem(self.sampled_areas.items[label])
         self.sync_region_visibility()
         if status != 'Generated':
             self.isolate_action.setChecked(False)
@@ -936,7 +941,7 @@ class MainWindow(HistoryActions, ProjectActions, QMainWindow):
             self.load_geometry(path)
 
     def load_geometry(self, path, *, on_error=None):
-        if self.import_process is not None or self.sampling.process is not None or self.saving_project or self.project_io is not None:
+        if self.project_busy():
             return
         process = QProcess(self)
         self.import_process = process
@@ -1052,8 +1057,10 @@ class MainWindow(HistoryActions, ProjectActions, QMainWindow):
         faces = sum(e["dimension"] == 2 for e in geometry["entities"])
         edges = sum(e["dimension"] == 1 for e in geometry["entities"])
         self.statusBar().showMessage(f"{geometry['name']} | {faces} faces · {edges} edges | {self.view.mode.title()} selection")
-        if geometry.get('source') and Path(geometry['source']).is_file():
-            self.record_recent_file(geometry['source'])
+        if geometry.get('source'):
+            src_path = Path(geometry['source'])
+            if src_path.is_file() and not src_path.parent.name.startswith('jorvik-project-'):
+                self.record_recent_file(src_path)
         self.reset_history()
         self.mark_project_clean()
 

@@ -32,14 +32,17 @@ def inspect(path, *, verify=False, report=emit):
     report({'event': 'metadata', 'summary': summary, 'rows': rows})
     if verify:
         iterator = iter_sweep_datasets(path, allow_partial=True)
-        for record in run['completed']:
-            try:
-                # Only the ID crosses the process boundary, never point arrays.
-                identity = next(iterator)['id']
-            except Exception as error:
-                report({'event': 'verification_error', 'id': record['id'], 'error': str(error) or type(error).__name__})
-                return False
-            report({'event': 'verified', 'id': identity})
+        try:
+            for record in run['completed']:
+                try:
+                    # Only the ID crosses the process boundary, never point arrays.
+                    identity = next(iterator)['id']
+                except Exception as error:
+                    report({'event': 'verification_error', 'id': record['id'], 'error': str(error) or type(error).__name__})
+                    return False
+                report({'event': 'verified', 'id': identity})
+        finally:
+            iterator.close()
     report({'event': 'done', 'verified': len(completed) if verify else None})
     return True
 

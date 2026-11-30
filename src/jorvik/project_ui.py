@@ -24,6 +24,8 @@ class ProjectActions(RecoveryActions):
         self.save_project_action.setEnabled(not busy)
         self.save_project_as_action.setEnabled(not busy)
         self.lightweight_copy_action.setEnabled(not busy and self.geometry is not None)
+        if hasattr(self, 'recent_menu') and self.recent_menu is not None:
+            self.recent_menu.setEnabled(not busy)
         self.refresh_history_actions()
 
     def project_state(self, camera=None):
@@ -158,6 +160,7 @@ class ProjectActions(RecoveryActions):
                     self.project_path=Path(path)
                     self.setWindowTitle('Jorvik — '+self.project_path.name)
                     self.statusBar().showMessage('Project saved: '+str(path))
+                    self.record_recent_file(self.project_path)
                     self.mark_project_clean()
                     self.clear_recovery()
                 result.append(True)
@@ -198,6 +201,7 @@ class ProjectActions(RecoveryActions):
                 self.project_path = Path(filename).resolve()
                 self.setWindowTitle('Jorvik — ' + self.project_path.name)
                 self.statusBar().showMessage('Empty project opened — import geometry to begin.')
+                self.record_recent_file(self.project_path)
                 self.mark_project_clean()
                 self.refresh_project_actions()
                 return True
@@ -279,6 +283,7 @@ class ProjectActions(RecoveryActions):
                 self.saved_digest = None
                 self.setWindowTitle('Jorvik — Recovered unsaved project')
             else:
+                self.record_recent_file(self.project_path)
                 self.mark_project_clean()
             if not valid and manifest['source_extension']=='.geo':
                 self.statusBar().showMessage('Project restored. Embedded .geo source is available; external Include/Merge dependencies may need restoring before regeneration.')
@@ -292,3 +297,18 @@ class ProjectActions(RecoveryActions):
     def remap_parameter_label(self, old, new):
         if self.parametrisation_setup:
             self.parametrisation_setup['regions']=[new if label==old else label for label in self.parametrisation_setup.get('regions',[])]
+            for step in self.parametrisation_setup.get('region_transforms', []):
+                step['regions'] = [new if r == old else r for r in step.get('regions', [])]
+                if step.get('step_id') == f'design:{old}':
+                    step['step_id'] = f'design:{new}'
+            if 'design' in self.parametrisation_setup:
+                for param in self.parametrisation_setup['design'].get('parameters', []):
+                    tgt = param.get('target', '')
+                    if tgt.startswith(f'region:{old}:'):
+                        param['target'] = f'region:{new}:' + tgt[len(f'region:{old}:'):]
+        for b in self.sampling.batches:
+            if isinstance(b.get('pairing'), dict) and b['pairing'].get('partner_label') == old:
+                b['pairing']['partner_label'] = new
+        for area_rec, _ in self.sampled_areas.areas.values():
+            if isinstance(area_rec.get('pairing'), dict) and area_rec['pairing'].get('partner_label') == old:
+                area_rec['pairing']['partner_label'] = new

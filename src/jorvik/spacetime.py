@@ -40,17 +40,14 @@ def attach_spacetime(
     times = t0 + u_t * (t1 - t0)
 
     if sort_by_time:
+        from .export import ARRAY_FIELDS
         order = np.argsort(times, kind='mergesort')
         times = times[order]
         record['coordinates'] = np.asarray(record['coordinates'], dtype=np.float64)[order].tolist()
         record['entity_tags'] = np.asarray(record['entity_tags'], dtype=int)[order].tolist()
-        for arr_field in (
-            'normals', 'partner_normals', 'weights', 'boundary_distances',
-            'adf_distances', 'adf_gradients', 'region_adf_distances',
-            'region_adf_gradients', 'transfinite_weights', 'transfinite_weight_gradients',
-            'tangent_u', 'tangent_v', 'principal_curvature_1', 'principal_curvature_2',
-            'mean_curvature', 'gaussian_curvature',
-        ):
+        for arr_field in ARRAY_FIELDS:
+            if arr_field in ('coordinates', 'entity_tags', 'times', 'time_window_index', 'spacetime_weights'):
+                continue
             if arr_field in record and record[arr_field] is not None:
                 record[arr_field] = np.asarray(record[arr_field])[order].tolist()
 

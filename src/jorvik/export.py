@@ -30,7 +30,42 @@ _OPTIONAL_1D_FLOAT_FIELDS = (
     'singularity_distances', 'rad_scores', 'interpolated_residuals',
 )
 _OPTIONAL_3D_VEC_FIELDS = ('partner_normals', 'adf_gradients', 'tangent_u', 'tangent_v')
+_OPTIONAL_2D_REG_FIELDS = ('region_adf_distances', 'transfinite_weights')
+_OPTIONAL_3D_REG_FIELDS = ('region_adf_gradients', 'transfinite_weight_gradients')
+EXTRA_PINN_ARRAY_FIELDS = (
+    *_OPTIONAL_1D_FLOAT_FIELDS,
+    'time_window_index',
+    *_OPTIONAL_3D_VEC_FIELDS,
+    *_OPTIONAL_2D_REG_FIELDS,
+    *_OPTIONAL_3D_REG_FIELDS,
+)
 FLOAT_DTYPES = {'float64': np.float64, 'float32': np.float32}
+
+
+def dataset_variable_name(label, index):
+    return (label if (re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', label)
+                      and not label.startswith(_PREFIX) and label not in _RESERVED)
+            else f'{_PREFIX}region_{index}')
+
+
+def _to_netcdf3(dataset, path):
+    """Write dataset to NETCDF3_64BIT via SciPy, UTF-8 encoding any non-ASCII string coords/vars."""
+    needs_utf8 = any(
+        var.dtype.kind == 'U' and any(not str(s).isascii() for s in var.values.flat)
+        for var in dataset.variables.values()
+    )
+    if needs_utf8:
+        ds_out = dataset.copy(deep=False)
+        for k, var in list(ds_out.variables.items()):
+            if var.dtype.kind == 'U' and any(not str(s).isascii() for s in var.values.flat):
+                encoded = np.char.encode(np.asarray(var.values, dtype=str), 'utf-8')
+                if k in ds_out.coords:
+                    ds_out.coords[k] = xr.DataArray(encoded, dims=var.dims, attrs=var.attrs)
+                else:
+                    ds_out[k] = xr.DataArray(encoded, dims=var.dims, attrs=var.attrs)
+        ds_out.to_netcdf(path, engine='scipy', format='NETCDF3_64BIT')
+    else:
+        dataset.to_netcdf(path, engine='scipy', format='NETCDF3_64BIT')
 
 
 def validate_batch_header(batch, labels, source_identity):
@@ -99,8 +134,7 @@ def to_xarray(batches, *, float_dtype='float64', cancelled=None):
             points = points.astype(target_dtype, copy=True)
         tags = validate_tags(batch)
         tags_i32 = tags.astype(np.int32, copy=tags is batch['entity_tags'])
-        name = label if (re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', label)
-                         and not label.startswith(_PREFIX) and label not in _RESERVED) else f'{_PREFIX}region_{index}'
+        name = dataset_variable_name(label, index)
         point_dim = f'{_PREFIX}points_{index}'
         tag_name = f'{_PREFIX}entity_tags_{index}'
         metadata = {key: value for key, value in batch.items() if key not in ARRAY_FIELDS}
@@ -221,7 +255,7 @@ def export_samples(batches, path, *, float_dtype='float64', cancelled=None):
                                          dir=path.parent, delete=False) as stream:
             temporary = Path(stream.name)
         if path.suffix.lower() == '.nc':
-            dataset.to_netcdf(temporary, engine='scipy', format='NETCDF3_64BIT')
+            _to_netcdf3(dataset, temporary)
         else:
             arrays = {name: variable.values for name, variable in dataset.data_vars.items()}
             arrays.update({name: coord.values for name, coord in dataset.coords.items()})

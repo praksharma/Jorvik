@@ -90,7 +90,7 @@ def evaluate_differential_geometry(batch):
                 else:
                     cross_val = np.linalg.norm(np.cross(dr, ddr), axis=1)
                     k1 = cross_val / np.maximum(speed ** 3, 1e-30)
-                    t2 = np.zeros_like(t1)
+                    t2, _ = _orthonormal_frame_from_normal(t1, ddr)
                 tangent_u[mask] = t1
                 tangent_v[mask] = t2
                 kappa_1[mask] = k1

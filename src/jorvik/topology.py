@@ -36,8 +36,8 @@ def validate_topology(geometry):
         groups = entity.get('groups')
         if not isinstance(groups, list) or any(type(t) is not int or t <= 0 for t in groups):
             raise ValueError('Invalid topology groups.')
-    display = {(e['dimension'], e['tag']) for e in geometry['entities']}
-    if display != {key for key in entities if key[0] in (1, 2)}:
+    display_keys = [(e['dimension'], e['tag']) for e in geometry['entities']]
+    if len(display_keys) != len(set(display_keys)) or set(display_keys) != {key for key in entities if key[0] in (1, 2)}:
         raise ValueError('Topology and display entity identities differ.')
     group_keys = {(g['dimension'], g['tag']): set(g['entities']) for g in geometry['groups']}
     for (dim, tag), entity in entities.items():

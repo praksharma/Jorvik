@@ -156,14 +156,15 @@ def validate_setup(setup, batches=None):
                     step = next((s for s in setup.get('region_transforms', []) if s.get('step_id') == f'design:{reg_label}'), None)
                     if step is None:
                         raise ValueError(f'Missing region transform step for {reg_label!r}.')
+                    step_scale = step.get('scale', [1.0, 1.0, 1.0])
                     if base_target.startswith('translation_'):
                         actual = step['translation']['xyz'.index(base_target[-1])]
                     elif base_target.startswith('scale_'):
-                        actual = step['scale']['xyz'.index(base_target[-1])]
+                        actual = step_scale['xyz'.index(base_target[-1])]
                     elif base_target == 'rotation_angle':
-                        actual = step['rotation_angle']
+                        actual = step.get('rotation_angle', 0.0)
                     else:
-                        if any(factor != value for factor in step['scale']):
+                        if any(factor != value for factor in step_scale):
                             raise ValueError('Uniform scale parameter differs from the actual region transform.')
                         actual = value
                 elif target.startswith('translation_'):
@@ -176,8 +177,10 @@ def validate_setup(setup, batches=None):
                         raise ValueError('Uniform scale parameter differs from the actual transform.')
                     actual = value
                 effective_target = parse_region_target(target)[1] if is_region_target(target) else target
+                rot_units = (step.get('angle_units', setup['angle_units'])
+                             if is_region_target(target) else setup['angle_units'])
                 expected_unit = ('source' if (effective_target.startswith('translation_') or target.startswith('geo:')) else
-                                 setup['angle_units'] if effective_target == 'rotation_angle' else 'dimensionless')
+                                 rot_units if effective_target == 'rotation_angle' else 'dimensionless')
                 if actual != value or units[name] != expected_unit:
                     raise ValueError('Named parameter provenance differs from the actual transform.')
     if batches is not None:
@@ -410,15 +413,61 @@ def transform_batches(batches, setup):
                     record.pop(key, None)
                 else:
                     record[key] = val
-        if affected and affine and 'boundary_distances' in batch:
+            if record.get('spacetime_status') == 'available':
+                if record.get('weight_status') == 'available' and 'weights' in record:
+                    if record.get('spacetime_role') == 'initial_condition':
+                        record['spacetime_measure'] = float(record['domain_measure'])
+                        record['spacetime_weights'] = list(record['weights'])
+                    elif 'time_bounds' in record:
+                        t0, t1 = float(record['time_bounds'][0]), float(record['time_bounds'][1])
+                        dt_span = t1 - t0
+                        record['spacetime_measure'] = dt_span * float(record['domain_measure'])
+                        record['spacetime_weights'] = (dt_span * np.asarray(record['weights'], dtype=float)).tolist()
+                else:
+                    record.pop('spacetime_weights', None)
+                    record.pop('spacetime_measure', None)
+        whole_consistent = (setup['scope'] == 'domain' and not has_region_steps)
+        if (affected or not whole_consistent) and affine and 'boundary_distances' in batch:
             from .refinement import transport_distances
-            dist_updates = transport_distances(batch, linear, setup['scope'] == 'domain' and not has_region_steps)
+            dist_updates = transport_distances(batch, linear, whole_consistent)
             for key, val in dist_updates.items():
                 if val is None:
                     record.pop(key, None)
                 else:
                     record[key] = val
-        whole_consistent = (setup['scope'] == 'domain' and not has_region_steps)
+        if (affected or not whole_consistent) and affine and (batch.get('adf_status') == 'available' or 'singularity_distances' in batch):
+            gram = linear.T @ linear
+            scale2 = float(gram[0, 0])
+            is_uniform = scale2 > 0 and np.allclose(gram, scale2 * np.eye(3), rtol=1e-6, atol=1e-8)
+            if whole_consistent and is_uniform:
+                s_factor = float(np.sqrt(scale2))
+                rot_mat = linear / s_factor
+                if batch.get('adf_status') == 'available':
+                    if 'adf_distances' in batch and batch['adf_distances'] is not None:
+                        record['adf_distances'] = (np.asarray(batch['adf_distances'], dtype=float) * s_factor).tolist()
+                    if 'adf_gradients' in batch and batch['adf_gradients'] is not None:
+                        record['adf_gradients'] = (np.asarray(batch['adf_gradients'], dtype=float) @ rot_mat.T).tolist()
+                    if 'region_adf_distances' in batch and batch['region_adf_distances'] is not None:
+                        record['region_adf_distances'] = (np.asarray(batch['region_adf_distances'], dtype=float) * s_factor).tolist()
+                    if 'region_adf_gradients' in batch and batch['region_adf_gradients'] is not None:
+                        record['region_adf_gradients'] = (np.asarray(batch['region_adf_gradients'], dtype=float) @ rot_mat.T).tolist()
+                    if 'transfinite_weight_gradients' in batch and batch['transfinite_weight_gradients'] is not None:
+                        record['transfinite_weight_gradients'] = ((np.asarray(batch['transfinite_weight_gradients'], dtype=float) @ rot_mat.T) / s_factor).tolist()
+                if 'singularity_distances' in batch and batch['singularity_distances'] is not None:
+                    record['singularity_distances'] = (np.asarray(batch['singularity_distances'], dtype=float) * s_factor).tolist()
+            else:
+                if batch.get('adf_status') == 'available':
+                    for adf_key in (
+                        'adf_distances', 'adf_gradients', 'region_adf_distances',
+                        'region_adf_gradients', 'transfinite_weights', 'transfinite_weight_gradients',
+                    ):
+                        record.pop(adf_key, None)
+                    record['adf_status'] = 'unavailable'
+                    record['adf_note'] = (
+                        'Non-uniform scaling or independent region movement invalidates Euclidean '
+                        'R-function ADFs and transfinite weights; re-evaluate ADF on the transformed geometry.'
+                    )
+                record.pop('singularity_distances', None)
         record['parametrisation'] = {
             'schema_version': setup['schema_version'], 'operation': 'affine' if affine else 'translation',
             'scope': setup['scope'], 'affected': affected,
@@ -464,7 +513,7 @@ def export_configuration(batches, setup, path, *, float_dtype='float64', cancell
     """Export one configuration with named parameter values and region metadata."""
     from pathlib import Path
     import xarray as xr
-    from .export import to_xarray, atomic_write
+    from .export import to_xarray, atomic_write, _to_netcdf3
     path = Path(path)
     if path.suffix.lower() not in ('.nc', '.npz'):
         raise ValueError('Choose a NetCDF (.nc) or NumPy (.npz) file.')
@@ -496,7 +545,7 @@ def export_configuration(batches, setup, path, *, float_dtype='float64', cancell
     try:
         def write(temporary):
             if path.suffix.lower() == '.nc':
-                dataset.to_netcdf(temporary, engine='scipy', format='NETCDF3_64BIT')
+                _to_netcdf3(dataset, temporary)
             else:
                 arrays = {name: array.values for name, array in dataset.variables.items()}
                 arrays['_gs_metadata'] = np.asarray(dataset.attrs['metadata_json'])
